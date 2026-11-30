@@ -39,7 +39,11 @@ COUPLED
     rhoCp            1e5;       // fluid rho*Cp, J/m^3/K
     conjugateSolver  AmgX;      // or Eigen (CPU)
     conjugateTolerance 1e-9;
-    timing           yes;       // per-section wall times in the log
+    // conjugateRelTol 1e-3;    // optional: reduce by this factor per outer iteration,
+                                // one AmgX solver kept and re-setup (default 0: a new
+                                // solver solved to conjugateTolerance every iteration)
+    timing           yes;       // per-section wall times in the log, and a
+                                // `conjugate timing:` line splitting the energy step
 }
 ```
 
@@ -154,6 +158,19 @@ solve ~0.8 s, AMG resetup ~0.3 s, upload ~0.2 s, and the rest host-side
 OpenFOAM assembly (operators ~0.7 s, triplets ~0.5 s) and residuals. The
 conjugate case spends ~1.6 s per iteration assembling its energy system on the
 host. Those are the next places to look.
+
+The `timing:` line's `energy+rest` section holds the whole conjugate step, including
+the temperature system's AmgX setup and Krylov solve on the GPU, so read it with the
+`conjugate timing:` line, which splits it into pattern, assembly, scatter, residuals,
+distribution (host) and setup / Krylov (GPU). On the 2 M-cell conjugate duct (16
+threads) the host part is now 0.24 s per iteration (was 0.32 s; scatter 0.045 -> 0.001 s)
+with the matrix unchanged bit for bit: the values go straight into the CSR array, the
+solids' constant Laplacian coefficients are kept (only the non-orthogonal correction
+and the boundary coefficients are recomputed; `CONJUGATE_CHECK=1` compares them with a
+full rebuild), and the fluid's segregated temperature operator is no longer built and
+discarded. On a GPU with slow FP64 the setup and Krylov parts dominate: try
+`conjugateRelTol 1e-3`, which reached the same answer (6e-9 relative) in the same
+number of outer iterations on that duct.
 
 ## Building
 
