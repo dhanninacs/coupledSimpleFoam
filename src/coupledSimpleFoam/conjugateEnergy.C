@@ -7,12 +7,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <sstream>
 #include <string>
 
 #include "fvm.H"
 #include "fvc.H"
+#include "surfaceInterpolationScheme.H"
 #include "fvMatrices.H"
 #include "IOdictionary.H"
 #include "Residuals.H"
@@ -56,6 +58,9 @@ namespace
         AMGX_vector_handle b = nullptr;
         AMGX_vector_handle x = nullptr;
         bool uploaded = false;
+        //- Kept across outer iterations when conjugateRelTol > 0
+        AMGX_config_handle cfg = nullptr;
+        AMGX_solver_handle slv = nullptr;
     };
 
     const char* const conjugateConfig =
@@ -119,7 +124,10 @@ Foam::conjugateEnergy::conjugateEnergy
     ),
     n_(0),
     patternBuilt_(false),
+    seg_(0),
+    solidCached_(false),
     amgx_(nullptr),
+    relTol_(coupledDict.lookupOrDefault<scalar>("conjugateRelTol", 0)),
     timing_(coupledDict.lookupOrDefault<bool>("timing", false)),
     tSetup_(0),
     tKrylov_(0)
@@ -205,6 +213,8 @@ Foam::conjugateEnergy::~conjugateEnergy()
     if (amgx_)
     {
         amgxState* st = static_cast<amgxState*>(amgx_);
+        if (st->slv) AMGX_solver_destroy(st->slv);
+        if (st->cfg) AMGX_config_destroy(st->cfg);
         if (st->x) AMGX_vector_destroy(st->x);
         if (st->b) AMGX_vector_destroy(st->b);
         if (st->A) AMGX_matrix_destroy(st->A);
@@ -305,6 +315,10 @@ void Foam::conjugateEnergy::buildPattern()
     std::vector<int> rows;
     std::vector<int> cols;
 
+    // The segments assemble() scatters: one per block below, in this order
+    segBegin_.assign(1, 0);
+    segDistinct_.clear();
+
     auto region = [&](const fvMesh& mesh, label off)
     {
         const label nc = mesh.nCells();
@@ -312,16 +326,19 @@ void Foam::conjugateEnergy::buildPattern()
         {
             rows.push_back(off + i); cols.push_back(off + i);
         }
+        endSegment(rows.size());
         const labelUList& l = mesh.lduAddr().lowerAddr();
         const labelUList& u = mesh.lduAddr().upperAddr();
         forAll(l, f)
         {
             rows.push_back(off + l[f]); cols.push_back(off + u[f]);   // upper
         }
+        endSegment(rows.size());
         forAll(l, f)
         {
             rows.push_back(off + u[f]); cols.push_back(off + l[f]);   // lower
         }
+        endSegment(rows.size());
         // Cyclic patches: each face's cell coupled to its partner's cell.
         forAll(mesh.boundary(), pi)
         {
@@ -333,6 +350,7 @@ void Foam::conjugateEnergy::buildPattern()
             {
                 rows.push_back(off + fc[i]); cols.push_back(off + nc[i]);
             }
+            endSegment(rows.size());
         }
     };
     region(fluid_, 0);
@@ -354,6 +372,7 @@ void Foam::conjugateEnergy::buildPattern()
             rows.push_back(b); cols.push_back(b);
             rows.push_back(b); cols.push_back(a);
         }
+        endSegment(rows.size());
     }
 
     // CSR with sorted, unique columns per row, and each contribution's slot.
@@ -384,6 +403,24 @@ void Foam::conjugateEnergy::buildPattern()
         const int* last = colIdx_.data() + rowPtr_[r + 1];
         slot_[k] = int(std::lower_bound(first, last, cols[k]) - colIdx_.data());
     }
+
+    // Which segments touch every slot at most once (parallel scatter)
+    label nDistinct = 0;
+    for (size_t g = 0; g + 1 < segBegin_.size(); g++)
+    {
+        std::vector<int> s(slot_.begin() + segBegin_[g], slot_.begin() + segBegin_[g + 1]);
+        std::sort(s.begin(), s.end());
+        const bool distinct = std::adjacent_find(s.begin(), s.end()) == s.end();
+        segDistinct_.push_back(distinct ? 1 : 0);
+        if (distinct) nDistinct++;
+    }
+    if (timing_)
+    {
+        Info<< "conjugate pattern: " << nc << " contributions in "
+            << segDistinct_.size() << " segments, " << nDistinct
+            << " scattered in parallel" << endl;
+    }
+
     values_.assign(colIdx_.size(), 0.0);
     rhs_.assign(n_, 0.0);
     x_.assign(n_, 0.0);
@@ -391,29 +428,153 @@ void Foam::conjugateEnergy::buildPattern()
 }
 
 
+void Foam::conjugateEnergy::endSegment(const size_t nContrib)
+{
+    segBegin_.push_back(int(nContrib));
+}
+
+
+template<class ValueFn>
+void Foam::conjugateEnergy::scatterSegment
+(
+    label& k,
+    const label n,
+    const ValueFn& value
+)
+{
+    // Every value goes to its slot exactly as the serial contribution list
+    // did: values_[slot_[k]] += value, in segment order.  Inside a segment
+    // whose slots are all distinct the order of the additions cannot change
+    // any sum, so those run in parallel.
+    if (segBegin_[seg_ + 1] - segBegin_[seg_] != n || segBegin_[seg_] != k)
+    {
+        FatalErrorInFunction
+            << "conjugate assembly segment " << seg_ << " holds " << n
+            << " contributions at " << k << " against a pattern of "
+            << segBegin_[seg_ + 1] - segBegin_[seg_] << " at "
+            << segBegin_[seg_] << exit(FatalError);
+    }
+    const int* slot = slot_.data() + k;
+    double* v = values_.data();
+    if (segDistinct_[seg_])
+    {
+        #pragma omp parallel for schedule(static)
+        for (label i = 0; i < n; i++)
+        {
+            v[slot[i]] += value(i);
+        }
+    }
+    else
+    {
+        for (label i = 0; i < n; i++)
+        {
+            v[slot[i]] += value(i);
+        }
+    }
+    k += n;
+    seg_++;
+}
+
+
+void Foam::conjugateEnergy::solidMatrix
+(
+    const label s,
+    scalarField& diag,
+    scalarField& source,
+    FieldField<Field, scalar>& internalCoeffs,
+    FieldField<Field, scalar>& boundaryCoeffs,
+    const labelHashSet& skip
+)
+{
+    // What -fvm::laplacian(kappa, T) (Gauss <interpolation> <snGrad>) would
+    // give, from the cached constant part.  OpenFOAM forms it as
+    //     fvmLaplacianUncorrected(kappa|Sf|, deltaCoeffs, T)
+    //     source -= V*div(kappa|Sf| * snGrad.correction(T))
+    // and then negates every coefficient: the expressions below are those,
+    // with the negation applied exactly (a sign change is exact), so the
+    // matrix is the one the original rebuilt every iteration.
+    const fvMesh& mesh = solids_[s];
+    volScalarField& T = Ts_[s];
+    const surfaceScalarField& gammaMagSf = solidGammaMagSf_[s];
+
+    // The fvMatrix constructor's boundary update, eventNo kept
+    {
+        const uint64_t ev = T.eventNo();
+        T.boundaryFieldRef().updateCoeffs();
+        T.eventNo() = ev;
+    }
+
+    diag = solidDiag_[s];
+
+    // Non-orthogonal correction (correctedSnGrad: always on); with
+    // fluxRequired or not the source is the same
+    source =
+        mesh.V()
+       *fvc::div(gammaMagSf*solidSnGrad_[s]().correction(T))().primitiveField();
+
+    const tmp<surfaceScalarField> tdeltaCoeffs(solidSnGrad_[s]().deltaCoeffs(T));
+    const surfaceScalarField& deltaCoeffs = tdeltaCoeffs();
+
+    forAll(T.boundaryField(), pi)
+    {
+        if (skip.found(pi))
+        {
+            continue;
+        }
+        const fvPatchScalarField& pT = T.boundaryField()[pi];
+        const fvsPatchScalarField& pGamma = gammaMagSf.boundaryField()[pi];
+        if (pT.coupled())
+        {
+            const fvsPatchScalarField& pDelta = deltaCoeffs.boundaryField()[pi];
+            internalCoeffs.set(pi, new scalarField(-(pGamma*pT.gradientInternalCoeffs(pDelta))));
+            boundaryCoeffs.set(pi, new scalarField(pGamma*pT.gradientBoundaryCoeffs(pDelta)));
+        }
+        else
+        {
+            internalCoeffs.set(pi, new scalarField(-(pGamma*pT.gradientInternalCoeffs())));
+            boundaryCoeffs.set(pi, new scalarField(pGamma*pT.gradientBoundaryCoeffs()));
+        }
+    }
+}
+
+
 void Foam::conjugateEnergy::assemble
 (
     const surfaceScalarField& phi,
-    const volScalarField& alphaEff,
-    std::vector<double>& contrib
+    const volScalarField& alphaEff
 )
 {
-    contrib.clear();
+    // values_ from zero, then every contribution added in the order the
+    // pattern recorded: the same sums as the old contribution list, without
+    // the list.
+    {
+        double* v = values_.data();
+        const label nv = label(values_.size());
+        #pragma omp parallel for schedule(static)
+        for (label q = 0; q < nv; q++) v[q] = 0.0;
+    }
     std::fill(rhs_.begin(), rhs_.end(), 0.0);
+    seg_ = 0;
+    label k = 0;
 
     // One region's matrix: diagonal (with the boundary coefficients of every
     // non-interface patch, as fvMatrix::solve adds them), upper, lower, and
     // its source into the right-hand side.
     auto region = [&]
     (
-        fvScalarMatrix& M,
+        const scalarField& diag0,
+        const scalarField& upper,
+        const scalarField& lower,
+        const scalarField& source0,
+        const FieldField<Field, scalar>& internalCoeffs,
+        const FieldField<Field, scalar>& boundaryCoeffs,
         const fvMesh& mesh,
         label off,
         const labelHashSet& skip
     )
     {
-        scalarField diag(M.diag());
-        scalarField source(M.source());
+        scalarField diag(diag0);
+        scalarField source(source0);
         forAll(mesh.boundary(), pi)
         {
             if (skip.found(pi))
@@ -421,8 +582,8 @@ void Foam::conjugateEnergy::assemble
                 continue;
             }
             const labelUList& fc = mesh.boundary()[pi].faceCells();
-            const scalarField& ic = M.internalCoeffs()[pi];
-            const scalarField& bc = M.boundaryCoeffs()[pi];
+            const scalarField& ic = internalCoeffs[pi];
+            const scalarField& bc = boundaryCoeffs[pi];
             // A coupled (cyclic) patch adds its internal coefficients to the
             // diagonal as any patch does (fvMatrix::addBoundaryDiag); its
             // boundary coefficients couple to the partner cells below
@@ -435,21 +596,21 @@ void Foam::conjugateEnergy::assemble
                 if (!coupled) source[fc[i]] += bc[i];
             }
         }
-        for (label i = 0; i < mesh.nCells(); i++)
         {
-            contrib.push_back(diag[i]);
-            rhs_[off + i] = source[i];
+            double* r = rhs_.data() + off;
+            const label nc = mesh.nCells();
+            #pragma omp parallel for schedule(static)
+            for (label i = 0; i < nc; i++) r[i] = source[i];
         }
-        const scalarField& upper = M.upper();
-        const scalarField& lower = M.hasLower() ? M.lower() : M.upper();
-        forAll(upper, f) contrib.push_back(upper[f]);
-        forAll(lower, f) contrib.push_back(lower[f]);
+        scatterSegment(k, mesh.nCells(), [&diag](label i) { return diag[i]; });
+        scatterSegment(k, upper.size(), [&upper](label f) { return upper[f]; });
+        scatterSegment(k, lower.size(), [&lower](label f) { return lower[f]; });
         // Cyclic partner coefficients, in the order the pattern lists them.
         forAll(mesh.boundary(), pi)
         {
             if (!mesh.boundary()[pi].coupled()) continue;
-            const scalarField& bc = M.boundaryCoeffs()[pi];
-            forAll(bc, i) contrib.push_back(-bc[i]);
+            const scalarField& bc = boundaryCoeffs[pi];
+            scatterSegment(k, bc.size(), [&bc](label i) { return -bc[i]; });
         }
     };
 
@@ -459,22 +620,131 @@ void Foam::conjugateEnergy::assemble
         TEqn *= dimensionedScalar("rhoCp", dimless, rhoCp_);
         labelHashSet skip;
         for (const interface& ifc : ifaces_) skip.insert(ifc.fluidPatch);
-        region(TEqn, fluid_, 0, skip);
+        region
+        (
+            TEqn.diag(), TEqn.upper(),
+            TEqn.hasLower() ? TEqn.lower() : TEqn.upper(),
+            TEqn.source(), TEqn.internalCoeffs(), TEqn.boundaryCoeffs(),
+            fluid_, 0, skip
+        );
     }
     forAll(solids_, s)
     {
-        volScalarField& T = Ts_[s];
-        fvScalarMatrix TEqn
-        (
-            -fvm::laplacian(dimensionedScalar("kappa", dimless, kappa_[s]), T)
-        );
         labelHashSet skip;
         for (const interface& ifc : ifaces_)
         {
             if (ifc.solid == s) skip.insert(ifc.solidPatch);
         }
-        region(TEqn, solids_[s], offset_[s + 1], skip);
+
+        if (!solidCached_)
+        {
+            // The first time: the full matrix, exactly as before, and the
+            // constant part of it kept
+            volScalarField& T = Ts_[s];
+            const dimensionedScalar kappa("kappa", dimless, kappa_[s]);
+            fvScalarMatrix TEqn(-fvm::laplacian(kappa, T));
+
+            solidDiag_.setSize(solids_.size());
+            solidUpper_.setSize(solids_.size());
+            solidGammaMagSf_.setSize(solids_.size());
+            solidSnGrad_.setSize(solids_.size());
+            solidDiag_.set(s, new scalarField(TEqn.diag()));
+            solidUpper_.set(s, new scalarField(TEqn.upper()));
+            if (TEqn.hasLower())
+            {
+                FatalErrorInFunction
+                    << "solid " << solids_[s].name() << ": an asymmetric"
+                    << " Laplacian" << exit(FatalError);
+            }
+            // kappa |Sf| as fvm::laplacian(dimensioned kappa, T) forms it,
+            // and the snGrad scheme of that laplacian's own scheme entry
+            const fvMesh& mesh = solids_[s];
+            const surfaceScalarField Gamma
+            (
+                IOobject(kappa.name(), T.instance(), mesh, IOobject::NO_READ),
+                mesh,
+                kappa
+            );
+            solidGammaMagSf_.set(s, new surfaceScalarField(Gamma*mesh.magSf()));
+            ITstream& is = mesh.schemes().laplacian
+            (
+                "laplacian(" + Gamma.name() + ',' + T.name() + ')'
+            );
+            const word scheme(is);
+            if (scheme != "Gauss")
+            {
+                FatalErrorInFunction
+                    << "solid laplacian scheme " << scheme << ": only Gauss"
+                    << " is cached" << exit(FatalError);
+            }
+            // the interpolation scheme is read (and unused: gamma is uniform)
+            surfaceInterpolationScheme<scalar>::New(mesh, is);
+            solidSnGrad_[s] = fv::snGradScheme<scalar>::New(mesh, is);
+
+            region
+            (
+                TEqn.diag(), TEqn.upper(), TEqn.upper(), TEqn.source(),
+                TEqn.internalCoeffs(), TEqn.boundaryCoeffs(),
+                solids_[s], offset_[s + 1], skip
+            );
+        }
+        else
+        {
+            const fvMesh& mesh = solids_[s];
+            scalarField diag;
+            scalarField source;
+            FieldField<Field, scalar> ic(mesh.boundary().size());
+            FieldField<Field, scalar> bc(mesh.boundary().size());
+            forAll(mesh.boundary(), pi)
+            {
+                if (skip.found(pi))
+                {
+                    ic.set(pi, new scalarField());
+                    bc.set(pi, new scalarField());
+                }
+            }
+            solidMatrix(s, diag, source, ic, bc, skip);
+
+            // CONJUGATE_CHECK set: build the full matrix the old way as well
+            // and report the largest difference (a test, not for runs)
+            if (std::getenv("CONJUGATE_CHECK"))
+            {
+                const dimensionedScalar kappa("kappa", dimless, kappa_[s]);
+                fvScalarMatrix M(-fvm::laplacian(kappa, Ts_[s]));
+                auto dev = [](const scalarField& a, const scalarField& b)
+                {
+                    scalar d = 0, m = vSmall;
+                    forAll(a, i)
+                    {
+                        d = max(d, mag(a[i] - b[i]));
+                        m = max(m, mag(b[i]));
+                    }
+                    return d/m;
+                };
+                scalar dIC = 0, dBC = 0;
+                forAll(mesh.boundary(), pi)
+                {
+                    if (skip.found(pi)) continue;
+                    dIC = max(dIC, dev(ic[pi], M.internalCoeffs()[pi]));
+                    dBC = max(dBC, dev(bc[pi], M.boundaryCoeffs()[pi]));
+                }
+                Info<< "conjugate check, solid " << mesh.name()
+                    << ": max |cached - full|/max|full| diag "
+                    << dev(diag, M.diag()) << " upper "
+                    << dev(solidUpper_[s], M.upper()) << " source "
+                    << dev(source, M.source()) << " (max |source| "
+                    << gMax(mag(M.source())()) << ") internalCoeffs " << dIC
+                    << " boundaryCoeffs " << dBC << endl;
+            }
+
+            region
+            (
+                diag, solidUpper_[s], solidUpper_[s], source, ic, bc,
+                mesh, offset_[s + 1], skip
+            );
+        }
     }
+    solidCached_ = true;
 
     // Interfaces: series conductance between the two cells of each pair.
     for (const interface& ifc : ifaces_)
@@ -484,19 +754,32 @@ void Foam::conjugateEnergy::assemble
         const scalarField& dF = pF.deltaCoeffs();
         const scalarField& dS = pS.deltaCoeffs();
         const scalarField& aF = alphaEff.boundaryField()[ifc.fluidPatch];
-        const scalarField magSf(pF.magSf());
-        forAll(ifc.fluidFace, i)
-        {
-            const label f = ifc.fluidFace[i];
-            const label g = ifc.solidFace[i];
-            const scalar hF = rhoCp_*aF[f]*dF[f];
-            const scalar hS = kappa_[ifc.solid]*dS[g];
-            const scalar G = magSf[f]/(1.0/hF + 1.0/hS);
-            contrib.push_back(G);
-            contrib.push_back(-G);
-            contrib.push_back(G);
-            contrib.push_back(-G);
-        }
+        const scalarField& magSf = pF.magSf();
+        const scalar kS = kappa_[ifc.solid];
+        const labelList& ff = ifc.fluidFace;
+        const labelList& sf = ifc.solidFace;
+        const scalar rhoCp = rhoCp_;
+        // four contributions per face pair: G, -G, G, -G
+        scatterSegment
+        (
+            k, 4*ff.size(),
+            [&](label j)
+            {
+                const label i = j/4;
+                const scalar hF = rhoCp*aF[ff[i]]*dF[ff[i]];
+                const scalar hS = kS*dS[sf[i]];
+                const scalar G = magSf[ff[i]]/(1.0/hF + 1.0/hS);
+                return (j % 2) ? -G : G;
+            }
+        );
+    }
+
+    if (k != label(slot_.size()) || seg_ + 1 != label(segBegin_.size()))
+    {
+        FatalErrorInFunction
+            << "conjugate assembly produced " << k
+            << " contributions against a pattern of " << slot_.size()
+            << exit(FatalError);
     }
 }
 
@@ -595,23 +878,38 @@ Foam::label Foam::conjugateEnergy::solveSystem(scalar initialResidual, scalar no
     amgxCommon::check(AMGX_vector_upload(st->b, int(n_), 1, rhs_.data()), "vector_upload rhs");
     amgxCommon::check(AMGX_vector_upload(st->x, int(n_), 1, x_.data()), "vector_upload x");
 
+    // conjugateRelTol > 0: each outer iteration reduces the residual by that
+    // fixed factor (the Dev engine's relTolReduction), with ONE AmgX solver
+    // kept for the run and only re-setup on the new coefficients.  0 (the
+    // default): as before - a new configuration and solver every outer
+    // iteration, solved all the way to conjugateTolerance.
+    const bool keep = relTol_ > 0;
     const scalar amgxTol =
-        std::min(scalar(0.1), 0.5*target/std::max(initialResidual, scalar(vSmall)));
-    std::ostringstream full;
-    full.precision(6);
-    std::string cfgText(conjugateConfig);
-    cfgText.replace(cfgText.find("@SMOOTHER@"), 10, amgxCommon::smootherConfig(smoother_));
-    full << cfgText << ", main:tolerance=" << amgxTol
-         << ", main:max_iters=" << maxIter_;
-    AMGX_config_handle cfg;
-    amgxCommon::check(AMGX_config_create(&cfg, full.str().c_str()), "config_create");
-    AMGX_solver_handle slv;
-    amgxCommon::check
-    (
-        AMGX_solver_create(&slv, amgxCommon::resources(), AMGX_mode_dDDI, cfg),
-        "solver_create"
-    );
-    amgxCommon::check(AMGX_solver_setup(slv, st->A), "solver_setup");
+        keep
+      ? relTol_
+      : std::min(scalar(0.1), 0.5*target/std::max(initialResidual, scalar(vSmall)));
+    AMGX_config_handle cfg = st->cfg;
+    AMGX_solver_handle slv = st->slv;
+    if (!slv)
+    {
+        std::ostringstream full;
+        full.precision(6);
+        std::string cfgText(conjugateConfig);
+        cfgText.replace(cfgText.find("@SMOOTHER@"), 10, amgxCommon::smootherConfig(smoother_));
+        full << cfgText << ", main:tolerance=" << amgxTol
+             << ", main:max_iters=" << maxIter_;
+        amgxCommon::check(AMGX_config_create(&cfg, full.str().c_str()), "config_create");
+        amgxCommon::check
+        (
+            AMGX_solver_create(&slv, amgxCommon::resources(), AMGX_mode_dDDI, cfg),
+            "solver_create"
+        );
+        amgxCommon::check(AMGX_solver_setup(slv, st->A), "solver_setup");
+    }
+    else
+    {
+        amgxCommon::check(AMGX_solver_resetup(slv, st->A), "solver_resetup");
+    }
     const auto tSetupEnd = std::chrono::steady_clock::now();
     amgxCommon::check(AMGX_solver_solve(slv, st->b, st->x), "solver_solve");
     const auto tSolveEnd = std::chrono::steady_clock::now();
@@ -621,8 +919,16 @@ Foam::label Foam::conjugateEnergy::solveSystem(scalar initialResidual, scalar no
     AMGX_solver_get_iterations_number(slv, &its);
     amgxCommon::check(AMGX_vector_download(st->x, x_.data()), "vector_download");
     amgxCommon::checkFinite(x_.data(), label(x_.size()), "the conjugate temperature");
-    AMGX_solver_destroy(slv);
-    AMGX_config_destroy(cfg);
+    if (keep)
+    {
+        st->cfg = cfg;
+        st->slv = slv;
+    }
+    else
+    {
+        AMGX_solver_destroy(slv);
+        AMGX_config_destroy(cfg);
+    }
     return label(its);
 #else
     return 0;
@@ -655,29 +961,24 @@ void Foam::conjugateEnergy::solve
     }
     const double tPattern = lap();
 
-    std::vector<double> contrib;
-    contrib.reserve(slot_.size());
-    assemble(phi, alphaEff, contrib);
+    // Operators, straight into the CSR values (the scatter is inside)
+    assemble(phi, alphaEff);
     const double tAssemble = lap();
-    if (contrib.size() != slot_.size())
-    {
-        FatalErrorInFunction
-            << "conjugate assembly produced " << contrib.size()
-            << " contributions against a pattern of " << slot_.size()
-            << exit(FatalError);
-    }
-    std::fill(values_.begin(), values_.end(), 0.0);
-    for (size_t k = 0; k < contrib.size(); k++)
-    {
-        values_[slot_[k]] += contrib[k];
-    }
 
     // Current temperatures as the initial guess.
-    for (label i = 0; i < fluid_.nCells(); i++) x_[i] = Tf_[i];
+    {
+        const label nf = fluid_.nCells();
+        const scalar* Tf = Tf_.primitiveField().cdata();
+        #pragma omp parallel for schedule(static)
+        for (label i = 0; i < nf; i++) x_[i] = Tf[i];
+    }
     forAll(solids_, s)
     {
         const label off = offset_[s + 1];
-        for (label i = 0; i < solids_[s].nCells(); i++) x_[off + i] = Ts_[s][i];
+        const label ns = solids_[s].nCells();
+        const scalar* Ts = Ts_[s].primitiveField().cdata();
+        #pragma omp parallel for schedule(static)
+        for (label i = 0; i < ns; i++) x_[off + i] = Ts[i];
     }
     const double tScatter = lap();
 
@@ -704,12 +1005,19 @@ void Foam::conjugateEnergy::solve
     Residuals<scalar>::append(fluid_, perf);
 
     // Distribute, then the interface temperature onto both interface patches.
-    for (label i = 0; i < fluid_.nCells(); i++) Tf_.primitiveFieldRef()[i] = x_[i];
+    {
+        scalar* Tf = Tf_.primitiveFieldRef().data();
+        const label nf = fluid_.nCells();
+        #pragma omp parallel for schedule(static)
+        for (label i = 0; i < nf; i++) Tf[i] = x_[i];
+    }
     forAll(solids_, s)
     {
         const label off = offset_[s + 1];
-        scalarField& Ti = Ts_[s].primitiveFieldRef();
-        for (label i = 0; i < solids_[s].nCells(); i++) Ti[i] = x_[off + i];
+        scalar* Ti = Ts_[s].primitiveFieldRef().data();
+        const label ns = solids_[s].nCells();
+        #pragma omp parallel for schedule(static)
+        for (label i = 0; i < ns; i++) Ti[i] = x_[off + i];
     }
     for (const interface& ifc : ifaces_)
     {

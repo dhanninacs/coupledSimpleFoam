@@ -1319,12 +1319,6 @@ int main(int argc, char *argv[])
                 momentumTransport->nu()/Pr + momentumTransport->nut()/Prt
             );
 
-            fvScalarMatrix TEqn
-            (
-                fvm::div(phi, T)
-              - fvm::laplacian(alphaEff, T)
-            );
-
             // No-op unless relaxationFactors/equations carries a T entry:
             // with no entry fvMatrix::relaxationFactor() returns 0 and
             // relax() returns immediately.  Same mechanism, same key and
@@ -1332,11 +1326,20 @@ int main(int argc, char *argv[])
             // private relaxation control.
             if (conjugate.valid())
             {
-                // Fluid and solids in one system; same fluid equation.
+                // Fluid and solids in one system; same fluid equation,
+                // which conjugateEnergy builds itself - the segregated TEqn
+                // is not formed here (it was, unused, before: the whole
+                // fluid operator twice per outer iteration).
                 conjugate->solve(phi, alphaEff);
             }
             else
             {
+                fvScalarMatrix TEqn
+                (
+                    fvm::div(phi, T)
+                  - fvm::laplacian(alphaEff, T)
+                );
+
                 TEqn.relax();
 
                 TEqn.solve();

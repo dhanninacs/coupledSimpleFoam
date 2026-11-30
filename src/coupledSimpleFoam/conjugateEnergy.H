@@ -47,6 +47,9 @@ Description
 #include "volFields.H"
 #include "surfaceFields.H"
 #include "PtrList.H"
+#include "FieldField.H"
+#include "HashSet.H"
+#include "snGradScheme.H"
 
 #include <memory>
 #include <vector>
@@ -94,8 +97,34 @@ class conjugateEnergy
     std::vector<double> x_;
     bool patternBuilt_;
 
+    //- The contribution list in segments, in assembly order: [begin, end)
+    //  into slot_, and whether every slot of the segment is distinct.  A
+    //  distinct segment is scattered in parallel: each value is still added
+    //  exactly once to a slot that no other contribution of the segment
+    //  touches, so the result is the serial one bit for bit.
+    std::vector<int> segBegin_;
+    std::vector<char> segDistinct_;
+    //- The next segment while buildPattern records / assemble scatters
+    label seg_;
+
+    //- The solids' -laplacian(kappa, T) coefficients that never change
+    //  (constant kappa, static mesh): the raw diagonal and the upper
+    //  (= lower) coefficients.  Built from the first full matrix; every
+    //  later iteration recomputes only what depends on T - the
+    //  non-orthogonal correction source and the boundary coefficients.
+    PtrList<scalarField> solidDiag_;
+    PtrList<scalarField> solidUpper_;
+    //- kappa |Sf| of each solid, and its Laplacian's own snGrad scheme
+    PtrList<surfaceScalarField> solidGammaMagSf_;
+    List<tmp<fv::snGradScheme<scalar>>> solidSnGrad_;
+    bool solidCached_;
+
     //- Opaque AmgX state (matrix, vectors) when the GPU solver is used
     void* amgx_;
+
+    //- COUPLED/conjugateRelTol: fixed AmgX reduction per outer iteration
+    //  with the solver kept (0 = solve to conjugateTolerance every time)
+    const scalar relTol_;
 
     //- COUPLED/timing: print the wall time of each part of solve()
     const bool timing_;
@@ -105,12 +134,28 @@ class conjugateEnergy
 
     void matchInterfaces();
     void buildPattern();
-    //- Contributions in assembly order (must match buildPattern)
+    //- Mark the end of a contribution segment (buildPattern)
+    void endSegment(const size_t nContrib);
+    //- Add n contributions value(i) to their slots, as the next segment
+    template<class ValueFn>
+    void scatterSegment(label& k, const label n, const ValueFn& value);
+    //- The values and right-hand side of the combined system, written
+    //  straight into values_ / rhs_ in the order buildPattern recorded
     void assemble
     (
         const surfaceScalarField& phi,
-        const volScalarField& alphaEff,
-        std::vector<double>& contrib
+        const volScalarField& alphaEff
+    );
+    //- Solid s's matrix in the original's terms: diag (raw), upper, source,
+    //  and the internal/boundary coefficients of every patch
+    void solidMatrix
+    (
+        const label s,
+        scalarField& diag,
+        scalarField& source,
+        FieldField<Field, scalar>& internalCoeffs,
+        FieldField<Field, scalar>& boundaryCoeffs,
+        const labelHashSet& skip
     );
     label solveSystem(scalar initialResidual, scalar normFactor);
     void residual(scalar& res, scalar& normFactor) const;
