@@ -97,6 +97,12 @@ class conjugateEnergy
     //- Opaque AmgX state (matrix, vectors) when the GPU solver is used
     void* amgx_;
 
+    //- COUPLED/timing: print the wall time of each part of solve()
+    const bool timing_;
+    //- solveSystem's own split: AmgX configuration and setup, and the solve
+    scalar tSetup_;
+    scalar tKrylov_;
+
     void matchInterfaces();
     void buildPattern();
     //- Contributions in assembly order (must match buildPattern)

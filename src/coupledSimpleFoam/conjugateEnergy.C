@@ -6,6 +6,7 @@
 #include "cyclicFvPatch.H"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <sstream>
 #include <string>
@@ -118,7 +119,10 @@ Foam::conjugateEnergy::conjugateEnergy
     ),
     n_(0),
     patternBuilt_(false),
-    amgx_(nullptr)
+    amgx_(nullptr),
+    timing_(coupledDict.lookupOrDefault<bool>("timing", false)),
+    tSetup_(0),
+    tKrylov_(0)
 {
     if (Pstream::parRun())
     {
@@ -554,6 +558,7 @@ Foam::label Foam::conjugateEnergy::solveSystem(scalar initialResidual, scalar no
     }
 
 #ifdef HAVE_AMGX
+    const auto tSystem0 = std::chrono::steady_clock::now();
     if (!amgx_)
     {
         amgxCommon::acquire();
@@ -607,7 +612,11 @@ Foam::label Foam::conjugateEnergy::solveSystem(scalar initialResidual, scalar no
         "solver_create"
     );
     amgxCommon::check(AMGX_solver_setup(slv, st->A), "solver_setup");
+    const auto tSetupEnd = std::chrono::steady_clock::now();
     amgxCommon::check(AMGX_solver_solve(slv, st->b, st->x), "solver_solve");
+    const auto tSolveEnd = std::chrono::steady_clock::now();
+    tSetup_ = std::chrono::duration<double>(tSetupEnd - tSystem0).count();
+    tKrylov_ = std::chrono::duration<double>(tSolveEnd - tSetupEnd).count();
     int its = 0;
     AMGX_solver_get_iterations_number(slv, &its);
     amgxCommon::check(AMGX_vector_download(st->x, x_.data()), "vector_download");
@@ -627,14 +636,29 @@ void Foam::conjugateEnergy::solve
     const volScalarField& alphaEff
 )
 {
+    typedef std::chrono::steady_clock clock;
+    const clock::time_point t0 = clock::now();
+    clock::time_point tMark = t0;
+    auto lap = [&tMark]()
+    {
+        const clock::time_point t = clock::now();
+        const double s = std::chrono::duration<double>(t - tMark).count();
+        tMark = t;
+        return s;
+    };
+    tSetup_ = 0;
+    tKrylov_ = 0;
+
     if (!patternBuilt_)
     {
         buildPattern();
     }
+    const double tPattern = lap();
 
     std::vector<double> contrib;
     contrib.reserve(slot_.size());
     assemble(phi, alphaEff, contrib);
+    const double tAssemble = lap();
     if (contrib.size() != slot_.size())
     {
         FatalErrorInFunction
@@ -655,19 +679,24 @@ void Foam::conjugateEnergy::solve
         const label off = offset_[s + 1];
         for (label i = 0; i < solids_[s].nCells(); i++) x_[off + i] = Ts_[s][i];
     }
+    const double tScatter = lap();
 
     solverPerformance perf(solverName_ + "Conjugate", Tf_.name());
     scalar res0 = 0.0;
     scalar normFactor = 1.0;
     residual(res0, normFactor);
+    double tResidual = lap();
+    double tSolve = 0;
     perf.initialResidual() = res0;
     perf.finalResidual() = res0;
     if (res0 > tolerance_)
     {
         perf.nIterations() = solveSystem(res0, normFactor);
+        tSolve = lap();
         scalar res1 = 0.0;
         scalar nf1 = 1.0;
         residual(res1, nf1);
+        tResidual += lap();
         perf.finalResidual() = res1;
         perf.checkConvergence(tolerance_, 0);
     }
@@ -712,6 +741,21 @@ void Foam::conjugateEnergy::solve
     forAll(Ts_, s)
     {
         Ts_[s].correctBoundaryConditions();
+    }
+    const double tDistribute = lap();
+
+    if (timing_)
+    {
+        // host: everything but the solver; the solver split as AmgX setup
+        // (config, solver_create, setup, upload) and Krylov iterations
+        Info<< "conjugate timing: pattern " << tPattern
+            << " assemble " << tAssemble << " scatter " << tScatter
+            << " residual " << tResidual << " distribute " << tDistribute
+            << " | solve " << tSolve << " (setup " << tSetup_ << ", krylov "
+            << tKrylov_ << ") | host "
+            << tAssemble + tScatter + tResidual + tDistribute
+            << " total " << std::chrono::duration<double>(tMark - t0).count()
+            << endl;
     }
 }
 
