@@ -44,9 +44,11 @@ Description
             fvVectorMatrix UEqn
             (
                 fvm::div(phi, U) + momentumTransport->divDevSigma(U)
+             == fvModels.source(U)
             )
-        i.e. exactly the operator that the stock incompressibleFluid solver
-        module builds (minus ddt/MRF/fvModels), using diag()/upper()/lower()
+        with fvConstraints.constrain(UEqn) applied, i.e. exactly the operator
+        that the stock incompressibleFluid solver module builds (minus
+        ddt/MRF), using diag()/upper()/lower()
         with lduAddr().lowerAddr()/upperAddr(), plus internalCoeffs() on the
         diagonal and boundaryCoeffs() on the RHS (or as the off-diagonal link
         to the remote cell on coupled patches).
@@ -124,6 +126,9 @@ Description
 #include "viscosityModel.H"
 #include "incompressibleMomentumTransportModel.H"
 #include "convergenceControl.H"
+#include "fvModels.H"
+#include "fvConstraints.H"
+#include "dlLibraryTable.H"
 #include "coupledLinearSystem.H"
 #include "conjugateEnergy.H"
 #include "amgxCommon.H"
@@ -568,19 +573,31 @@ int main(int argc, char *argv[])
         // ------------------------------------------- momentum operator
         // Identical to the stock incompressibleFluid momentum predictor
         // (applications/modules/incompressibleFluid/momentumPredictor.C)
-        // without ddt (steady), MRF and fvModels, and crucially UNRELAXED -
-        // a coupled solve has no equation relaxation.  For a laminar
+        // without ddt (steady) and MRF, and crucially UNRELAXED - a coupled
+        // solve has no equation relaxation.  fvModels momentum sources
+        // (porosityForce, semiImplicitSource, ...) and fvConstraints matrix
+        // constraints enter exactly as they do there; everything below reads
+        // the matrix through diag()/upper()/lower()/source(), so an implicit
+        // source lands on the coupled diagonal (and in aP, hence in the
+        // Rhie-Chow D_f, as in rAU = 1/UEqn.A()) and an explicit one on the
+        // right-hand side.  For a laminar
         // (Stokes) model divDevSigma expands to
         //     fvm::divc(-nuEff_f*(Sf & dev2(T(grad(U)))), U)
         //   - fvm::laplacian(nuEff_f, U)
         // i.e. exactly the old "-fvm::laplacian(nuf,U) + divDevTauCorrection"
         // pair; for a RAS model nuEff = nu + nut and the whole turbulence
         // machinery (wall functions included) comes with it.
+        fvModels.correct();
+
         fvVectorMatrix UEqn
         (
             fvm::div(phi, U)
           + momentumTransport->divDevSigma(U)
+         ==
+            fvModels.source(U)
         );
+
+        fvConstraints.constrain(UEqn);
 
         // --------------------------- component-wise coupled diagonal aP
         vectorField aP(mesh.nCells(), vector::zero);
@@ -1275,6 +1292,17 @@ int main(int argc, char *argv[])
                 << " (excl. pRef cell " << sumLocalNoPin << ")"
                 << ", max|div(phi)| = " << maxLocal
                 << ", normalised = " << sumLocalNoPin/refFlux << endl;
+        }
+
+        // ================================== field constraints (limitMag...)
+        // As after the stock momentum predictor and pressure corrector:
+        // applied to U only.  phi is left as the conservative coupled flux
+        // just built, so continuity stays exact; the constrained U is what
+        // the turbulence update, the next outer iteration and the written
+        // field see.
+        if (fvConstraints.constrain(U))
+        {
+            U.correctBoundaryConditions();
         }
 
         sectionTimer("continuity");

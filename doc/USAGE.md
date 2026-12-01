@@ -372,13 +372,53 @@ outer iteration. Practical consequences:
   is harmless - it is simply inert during the run, and is picked up normally
   when the same case is run with `foamRun`.
 
-### 1.6 Out of scope
+### 1.6 `fvModels` and `fvConstraints`
+
+`constant/fvModels` and `system/fvConstraints` are read and applied as
+`foamRun -solver incompressibleFluid` applies them, so a case keeps its porous
+zones and momentum sources when it moves to the coupled solver:
+
+- **Momentum sources** (`fvModels.source(U)`: `porosityForce`,
+  `semiImplicitSource`, ...) go into the coupled momentum rows. An implicit
+  part lands on the diagonal, and therefore also in the Rhie-Chow `D_f`
+  (exactly as `rAU = 1/UEqn.A()` includes it in the segregated solver); an
+  explicit part goes to the right-hand side.
+- **Matrix constraints** (`fvConstraints.constrain(UEqn)`) are applied to the
+  momentum matrix before it is assembled.
+- **Field constraints** (`fvConstraints.constrain(U)`: `limitMag`, ...) are
+  applied to `U` after each coupled solve, once the conservative flux has been
+  rebuilt. The flux itself is not changed, so continuity stays exact; the
+  limited `U` is what the turbulence update, the next outer iteration and the
+  written field see.
+- Turbulence (`k`, `epsilon`, `omega`, ...) sources and constraints come from
+  the momentum-transport model itself, as with `foamRun`.
+
+The models are loaded from `libfvModels` and `libfvConstraints` at start-up;
+models from other libraries need the usual `libs` entry.
+
+Two things behave differently from SIMPLE:
+
+- **An active `limitMag`.** SIMPLE feeds the limited velocity back into its
+  pressure equation; the coupled solver can only limit `U` after the solve, so
+  the pressure and flux stay those of the unlimited solution and the outer
+  iterations do not converge while the limit is active. In a 2D porous-blockage
+  test with the limit set below the natural maximum (1.15 against 1.25), both
+  solvers held `max|U|` at exactly 1.15, but the pressure fields differed by
+  up to 12 % of the pressure range. Used as intended, as a safety cap that is
+  inactive at convergence, it changes nothing.
+- **Constraints that fix values inside the domain**
+  (`fixedValueConstraint` on `U`, `meanVelocityForce`) are untested. The
+  momentum rows of fixed cells still carry the implicit pressure gradient, and
+  `meanVelocityForce`'s velocity correction does not reach the coupled flux.
+
+With no `fvModels` or `fvConstraints` file the solution is bit-for-bit the one
+the solver gave before the feature existed.
+
+### 1.7 Out of scope
 
 The solver assembles the momentum and continuity equations only. Not
 supported, and silently absent rather than diagnosed:
 
-- `fvModels` / `fvConstraints` (so no `fvOptions`-style sources, no porous
-  zones, no explicit turbulence sources)
 - MRF, mesh motion, `adjustPhi`
 - energy equation, conjugate heat transfer, multiphase, compressibility
 - transient time-accurate simulation
