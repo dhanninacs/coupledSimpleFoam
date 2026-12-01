@@ -8,6 +8,23 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `fvModels` and `fvConstraints` (FoamWin issue #6). Momentum sources such as
+  `porosityForce` and `semiImplicitSource` are assembled into the coupled
+  momentum rows, matrix constraints are applied to the momentum matrix, and
+  field constraints such as `limitMag` are applied to `U` after each coupled
+  solve, as `foamRun -solver incompressibleFluid` applies them; the same
+  assembly feeds the Eigen, PETSc and AmgX backends. `libfvModels` and
+  `libfvConstraints` are loaded at start-up, before the momentum-transport
+  model, so a RAS case with a porous zone no longer stops with
+  "Unknown model type porosityForce". A case without these files gives the same
+  solution bit for bit. doc/USAGE.md 1.6 states what differs from SIMPLE.
+- `limitMagImplicit` (default `yes`) and `limitMagGain` (default `0.3`): a
+  `limitMag` constraint on `U` also becomes an implicit drag on the momentum
+  diagonal, set by an integral controller from the unclipped solution, so an
+  active limit reaches pressure and flux and the outer iterations converge to a
+  field with `|U| <= max` and exact continuity. A clip alone cannot converge
+  while the limit is active. A limit that is never reached changes nothing.
+
 - `solveEnergy` (default `no`) with `Pr` and `Prt`: a temperature transport
   equation solved segregated after the coupled pressure-velocity step, on the
   conservative Rhie-Chow flux the coupled solve already produces. Verified

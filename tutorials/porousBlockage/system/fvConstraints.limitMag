@@ -1,0 +1,27 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+  =========                 |
+  \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox
+   \\    /   O peration     | Website:  https://openfoam.org
+    \\  /    A nd           | Version:  14
+     \\/     M anipulation  |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    format      ascii;
+    class       dictionary;
+    location    "system";
+    object      fvConstraints;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+// Copied to system/fvConstraints by Allrun for its second run.  0.15 below
+// the 1.2496 maximum the porous run reaches, so the limit is active.
+limitU
+{
+    type            limitMag;
+    cellZone        all;
+    field           U;
+    max             1.15;
+}
+
+// ************************************************************************* //

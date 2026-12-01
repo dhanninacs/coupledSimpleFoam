@@ -779,7 +779,7 @@ Stay with the segregated solver when:
 - the case is RANS at production accuracy - the lagged turbulence caps what the
   coupled pressure-velocity solve can buy;
 - the case needs anything outside this solver's scope: transient, compressible,
-  multiphase, energy, `fvModels`, `fvConstraints` or MRF.
+  multiphase, energy or MRF.
 
 
 ## 8. Scale-up: 2.15 million cells, 8.6 million unknowns

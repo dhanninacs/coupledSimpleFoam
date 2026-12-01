@@ -1,0 +1,52 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+  =========                 |
+  \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox
+   \\    /   O peration     | Website:  https://openfoam.org
+    \\  /    A nd           | Version:  14
+     \\/     M anipulation  |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    format      ascii;
+    class       dictionary;
+    location    "system";
+    object      fvSolution;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+// `solvers`, `PIMPLE` and `relaxationFactors` are read only by
+// `foamRun -solver incompressibleFluid`, the segregated reference.
+
+solvers
+{
+    p { solver GAMG; smoother GaussSeidel; tolerance 1e-08; relTol 0.01; }
+    U { solver smoothSolver; smoother GaussSeidel; tolerance 1e-09; relTol 0; }
+}
+
+PIMPLE
+{
+    nNonOrthogonalCorrectors 0;
+    consistent      yes;
+    pRefCell        0;
+    pRefValue       0;
+    residualControl { p 1e-7; U 1e-8; }
+}
+
+relaxationFactors { equations { U 0.9; } }
+
+// ---- fully coupled solver: coupledSimpleFoam ----------------------------
+COUPLED
+{
+    // 32 outer iterations with the porous zone alone; about 190 with the
+    // active limitMag of system/fvConstraints.limitMag.
+    nOuterIterations 300;
+    linearSolver     SparseLU;
+    residualControl  { U 1e-8; p 1e-7; }
+
+    // limitMag on U is also applied as an implicit drag (doc/USAGE.md 1.6).
+    // These are the defaults, spelled out.
+    limitMagImplicit yes;
+    limitMagGain     0.3;
+}
+
+// ************************************************************************* //

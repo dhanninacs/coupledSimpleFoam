@@ -44,9 +44,11 @@ Description
             fvVectorMatrix UEqn
             (
                 fvm::div(phi, U) + momentumTransport->divDevSigma(U)
+             == fvModels.source(U)
             )
-        i.e. exactly the operator that the stock incompressibleFluid solver
-        module builds (minus ddt/MRF/fvModels), using diag()/upper()/lower()
+        with fvConstraints.constrain(UEqn) applied, i.e. exactly the operator
+        that the stock incompressibleFluid solver module builds (minus
+        ddt/MRF), using diag()/upper()/lower()
         with lduAddr().lowerAddr()/upperAddr(), plus internalCoeffs() on the
         diagonal and boundaryCoeffs() on the RHS (or as the off-diagonal link
         to the remote cell on coupled patches).
@@ -124,6 +126,10 @@ Description
 #include "viscosityModel.H"
 #include "incompressibleMomentumTransportModel.H"
 #include "convergenceControl.H"
+#include "fvModels.H"
+#include "fvConstraints.H"
+#include "dlLibraryTable.H"
+#include "fvCellZone.H"
 #include "coupledLinearSystem.H"
 #include "conjugateEnergy.H"
 #include "amgxCommon.H"
@@ -537,6 +543,93 @@ int main(int argc, char *argv[])
     scalar ewResPrev = -1.0;
     scalar ewEtaPrev = -1.0;
 
+    // ------------------------------------------- implicit limitMag on U
+    // A limitMag constraint on U that only clips U after the coupled solve
+    // never reaches the pressure or the flux, and the next solve undoes the
+    // clip, so the outer iterations cannot converge while it is active.
+    // With limitMagImplicit (default on) every such constraint also becomes
+    // an implicit drag kLim*V on the momentum diagonal of its cells.  kLim is
+    // an integral controller, updated once per outer iteration from the
+    // UNCLIPPED solution:
+    //     kLim <- max(0, kLim + limitMagGain*(aP/V)*(|U|/max - 1))
+    // so at a fixed point each cell either carries no drag and |U| <= max,
+    // or carries drag and |U| = max, and pressure, flux and velocity are one
+    // consistent coupled solution.  Cells below the limit never get a drag,
+    // so an inactive limitMag changes nothing.  The post-solve clip stays as
+    // a backstop.  On the 2-D porous blockage with the limit below the
+    // natural maximum, gain 0.3 converged in 188 outer iterations, 0.2 in 263,
+    // and 0.5 oscillated: lower the gain if a case oscillates.
+    const bool limitMagImplicit =
+        coupledDict.lookupOrDefault<Switch>("limitMagImplicit", true);
+    const scalar limitMagGain =
+        coupledDict.lookupOrDefault<scalar>("limitMagGain", 0.3);
+
+    scalarField limitUmax(mesh.nCells(), great);
+    bool hasLimitMag = false;
+
+    if (limitMagImplicit)
+    {
+        // The dictionary the fvConstraints mesh object has read: the case's
+        // system/fvConstraints, also in a parallel run, where each processor
+        // directory has no system/ of its own.
+        const dictionary& fvcDict =
+            static_cast<const IOdictionary&>(fvConstraints);
+
+        forAllConstIter(dictionary, fvcDict, iter)
+        {
+            if (!iter().isDict())
+            {
+                continue;
+            }
+
+            const dictionary& d = iter().dict();
+
+            if
+            (
+                d.lookupOrDefault<word>("type", word::null) != "limitMag"
+            )
+            {
+                continue;
+            }
+
+            const dictionary& coeffs = d.optionalSubDict("limitMagCoeffs");
+
+            if (coeffs.lookup<word>("field") != U.name())
+            {
+                continue;
+            }
+
+            const scalar Umax = coeffs.lookup<scalar>("max");
+
+            fvCellZone zone(mesh, coeffs);
+            zone.regenerate();
+            const labelList& cells = zone.zone();
+
+            forAll(cells, i)
+            {
+                limitUmax[cells[i]] = min(limitUmax[cells[i]], Umax);
+            }
+
+            hasLimitMag = true;
+
+            Info<< "limitMag " << iter().keyword() << ": implicit on "
+                << returnReduce(cells.size(), sumOp<label>())
+                << " cells, max " << Umax
+                << ", gain " << limitMagGain << endl;
+        }
+    }
+
+    scalarField kLim(hasLimitMag ? mesh.nCells() : 0, 0.0);
+    scalarField limitRatio(hasLimitMag ? mesh.nCells() : 0, 0.0);
+
+    if (hasLimitMag)
+    {
+        forAll(limitRatio, celli)
+        {
+            limitRatio[celli] = mag(U[celli])/limitUmax[celli];
+        }
+    }
+
     const bool timing = coupledDict.lookupOrDefault<bool>("timing", false);
     auto timerLast = std::chrono::steady_clock::now();
     std::string timerLine;
@@ -568,19 +661,76 @@ int main(int argc, char *argv[])
         // ------------------------------------------- momentum operator
         // Identical to the stock incompressibleFluid momentum predictor
         // (applications/modules/incompressibleFluid/momentumPredictor.C)
-        // without ddt (steady), MRF and fvModels, and crucially UNRELAXED -
-        // a coupled solve has no equation relaxation.  For a laminar
+        // without ddt (steady) and MRF, and crucially UNRELAXED - a coupled
+        // solve has no equation relaxation.  fvModels momentum sources
+        // (porosityForce, semiImplicitSource, ...) and fvConstraints matrix
+        // constraints enter exactly as they do there; everything below reads
+        // the matrix through diag()/upper()/lower()/source(), so an implicit
+        // source lands on the coupled diagonal (and in aP, hence in the
+        // Rhie-Chow D_f, as in rAU = 1/UEqn.A()) and an explicit one on the
+        // right-hand side.  For a laminar
         // (Stokes) model divDevSigma expands to
         //     fvm::divc(-nuEff_f*(Sf & dev2(T(grad(U)))), U)
         //   - fvm::laplacian(nuEff_f, U)
         // i.e. exactly the old "-fvm::laplacian(nuf,U) + divDevTauCorrection"
         // pair; for a RAS model nuEff = nu + nut and the whole turbulence
         // machinery (wall functions included) comes with it.
+        fvModels.correct();
+
         fvVectorMatrix UEqn
         (
             fvm::div(phi, U)
           + momentumTransport->divDevSigma(U)
+         ==
+            fvModels.source(U)
         );
+
+        fvConstraints.constrain(UEqn);
+
+        // Implicit limitMag drag (see its set-up before the outer loop):
+        // update kLim from the last unclipped solution, then add kLim*V to
+        // the momentum diagonal, so it also enters aP and the Rhie-Chow D_f.
+        if (hasLimitMag)
+        {
+            scalarField& diag = UEqn.diag();
+            const scalarField& V = mesh.V();
+
+            label nActive = 0;
+            scalar maxRatio = 0;
+            scalar maxDragFrac = 0;
+
+            forAll(kLim, celli)
+            {
+                if (limitUmax[celli] >= great)
+                {
+                    continue;
+                }
+
+                const scalar aPbyV = diag[celli]/V[celli];
+
+                kLim[celli] = max
+                (
+                    kLim[celli]
+                  + limitMagGain*aPbyV*(limitRatio[celli] - 1),
+                    scalar(0)
+                );
+
+                maxRatio = max(maxRatio, limitRatio[celli]);
+
+                if (kLim[celli] > 0)
+                {
+                    nActive++;
+                    maxDragFrac = max(maxDragFrac, kLim[celli]/aPbyV);
+                    diag[celli] += kLim[celli]*V[celli];
+                }
+            }
+
+            Info<< "limitMag implicit: active cells "
+                << returnReduce(nActive, sumOp<label>())
+                << ", max |U|/limit " << returnReduce(maxRatio, maxOp<scalar>())
+                << ", max drag/aP "
+                << returnReduce(maxDragFrac, maxOp<scalar>()) << endl;
+        }
 
         // --------------------------- component-wise coupled diagonal aP
         vectorField aP(mesh.nCells(), vector::zero);
@@ -1275,6 +1425,26 @@ int main(int argc, char *argv[])
                 << " (excl. pRef cell " << sumLocalNoPin << ")"
                 << ", max|div(phi)| = " << maxLocal
                 << ", normalised = " << sumLocalNoPin/refFlux << endl;
+        }
+
+        // ================================== field constraints (limitMag...)
+        // As after the stock momentum predictor and pressure corrector:
+        // applied to U only.  phi is left as the conservative coupled flux
+        // just built, so continuity stays exact; the constrained U is what
+        // the turbulence update, the next outer iteration and the written
+        // field see.  The implicit limitMag drag is driven by the solution
+        // BEFORE this clip.
+        if (hasLimitMag)
+        {
+            forAll(limitRatio, celli)
+            {
+                limitRatio[celli] = mag(U[celli])/limitUmax[celli];
+            }
+        }
+
+        if (fvConstraints.constrain(U))
+        {
+            U.correctBoundaryConditions();
         }
 
         sectionTimer("continuity");

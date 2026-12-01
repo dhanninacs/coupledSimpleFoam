@@ -119,8 +119,10 @@ than `kEpsilon` and
 `kOmegaSST`, and the Eigen `BiCGSTAB` backend on the shipped tutorials. Heat
 transfer is available (`solveEnergy`) but only as a **passive scalar**: no
 buoyancy, constant properties, and the laminar case alone is validated. There
-is no multiphase, no `fvModels`/`fvConstraints`, no MRF, and no transient
-mode — the solver is steady-state by construction.
+is no multiphase, no MRF, and no transient mode — the solver is steady-state
+by construction. Momentum `fvModels` (porous zones, sources) and
+`fvConstraints` are applied as `foamRun` applies them
+([doc/USAGE.md](doc/USAGE.md) 1.6).
 
 The performance trade-off is the important part, and it turns on problem size.
 The solver wins on **outer iteration count** and on **depth of convergence**

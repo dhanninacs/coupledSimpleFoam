@@ -372,13 +372,92 @@ outer iteration. Practical consequences:
   is harmless - it is simply inert during the run, and is picked up normally
   when the same case is run with `foamRun`.
 
-### 1.6 Out of scope
+### 1.6 `fvModels` and `fvConstraints`
+
+`constant/fvModels` and `system/fvConstraints` are read and applied as
+`foamRun -solver incompressibleFluid` applies them, so a case keeps its porous
+zones and momentum sources when it moves to the coupled solver:
+
+- **Momentum sources** (`fvModels.source(U)`: `porosityForce`,
+  `semiImplicitSource`, ...) go into the coupled momentum rows. An implicit
+  part lands on the diagonal, and therefore also in the Rhie-Chow `D_f`
+  (exactly as `rAU = 1/UEqn.A()` includes it in the segregated solver); an
+  explicit part goes to the right-hand side.
+- **Matrix constraints** (`fvConstraints.constrain(UEqn)`) are applied to the
+  momentum matrix before it is assembled.
+- **Field constraints** (`fvConstraints.constrain(U)`: `limitMag`, ...) are
+  applied to `U` after each coupled solve, once the conservative flux has been
+  rebuilt. The flux itself is not changed, so continuity stays exact; the
+  limited `U` is what the turbulence update, the next outer iteration and the
+  written field see.
+- **`limitMag` on `U` is also applied implicitly** (`limitMagImplicit`, default
+  `yes`), so that pressure and flux see the limit too (below).
+- Turbulence (`k`, `epsilon`, `omega`, ...) sources and constraints come from
+  the momentum-transport model itself, as with `foamRun`.
+
+The models are loaded from `libfvModels` and `libfvConstraints` at start-up;
+models from other libraries need the usual `libs` entry.
+
+**`limitMag` on `U`.** Clipping `U` after a coupled solve alone never reaches
+the pressure or the flux, and the next solve undoes the clip, so the outer
+iterations cannot converge while the limit is active. The solver therefore
+also turns every `limitMag` on `U` into an implicit drag `kLim*V` on the
+momentum diagonal of its cells, with `kLim` adjusted once per outer iteration
+from the unclipped solution:
+
+    kLim <- max(0, kLim + limitMagGain*(aP/V)*(|U|/max - 1))
+
+At convergence each cell either carries no drag and `|U| <= max`, or carries
+drag and `|U| = max`, and pressure, flux and velocity are one consistent
+solution. Cells below the limit never get a drag, so a limit that is never
+reached changes nothing, bit for bit. The post-solve clip stays as a backstop.
+The log prints `limitMag implicit: active cells N, max |U|/limit r, max
+drag/aP d` every outer iteration.
+
+| `COUPLED` key | Default | Meaning |
+| --- | --- | --- |
+| `limitMagImplicit` | `yes` | `no` gives the clip alone (does not converge while the limit is active) |
+| `limitMagGain` | `0.3` | controller gain; lower it (0.1-0.2) if `active cells` keeps changing |
+
+On the 2D porous blockage with the limit below the natural maximum (1.15
+against 1.25): gain 0.3 converged in 188 outer iterations, 0.2 in 263, both to
+the same field, and 0.5 oscillated. Mass stayed conserved to 1e-14. Against
+`foamRun` with the same limit, `max|U|` was 1.15 in both, the mean pressure
+0.0896 against 0.0878 and the largest local velocity difference 0.039; the
+clip alone had left 0.0564 and 0.183. SIMPLE limits `U` inside its
+predictor-corrector loop rather than through a drag, so the two do not agree
+exactly. A 2-rank PETSc run gave the serial answer to 1e-10 in the same 188
+outer iterations.
+
+On a steady RANS case whose own solution never settles (`windAroundBuildings`
+with a porous vegetation zone, 185k cells, kEpsilon, AmgX) the limiter does not
+settle either:
+
+- limit 18 m/s against a natural maximum of 21 m/s: 200-400 cells carry drag
+  (at most 8 % of `aP`) and the worst cell hovers at 1.04-1.08 times the limit
+  (the written field is clipped to it). With `adaptiveTolerance` the inner
+  tolerance then stays loose, because the outer residual stops falling, and
+  continuity drops from 3e-9 to 1e-4 (normalised); a fixed `relTol` avoids that.
+- limit 12 m/s, barely above the 10 m/s inlet: a third of the domain carries
+  drag and the worst cell stays near twice the limit. A limit that far below
+  the flow it constrains is not a safety cap, and neither formulation gives a
+  converged answer for it.
+
+One thing behaves differently from SIMPLE:
+
+- **Constraints that fix values inside the domain**
+  (`fixedValueConstraint` on `U`, `meanVelocityForce`) are untested. The
+  momentum rows of fixed cells still carry the implicit pressure gradient, and
+  `meanVelocityForce`'s velocity correction does not reach the coupled flux.
+
+With no `fvModels` or `fvConstraints` file the solution is bit-for-bit the one
+the solver gave before the feature existed.
+
+### 1.7 Out of scope
 
 The solver assembles the momentum and continuity equations only. Not
 supported, and silently absent rather than diagnosed:
 
-- `fvModels` / `fvConstraints` (so no `fvOptions`-style sources, no porous
-  zones, no explicit turbulence sources)
 - MRF, mesh motion, `adjustPhi`
 - energy equation, conjugate heat transfer, multiphase, compressibility
 - transient time-accurate simulation
@@ -495,6 +574,8 @@ backend**; only the active backend reads them.
 | `solveEnergy` | `Switch` | `no` | Solve a temperature transport equation, segregated, after the coupled p-U solve of each outer iteration. **With it off nothing about the run changes**: `T` is not constructed, no `0/T` is read and no extra line is printed. With it on the case must provide `0/T`, a `solvers { T { ... } }` entry and `div(phi,T)` / `laplacian(alphaEff,T)` schemes; a missing `0/T` is a fatal error naming the switch. `T` is a **passive** scalar and never feeds back into momentum - see section 9. |
 | `Pr` | `scalar` | `0.71` | Laminar Prandtl number, used as `alphaEff = nu/Pr + nut/Prt`. Only read when `solveEnergy` is on. Must be positive. Air is 0.71, water at 20 C about 7. It lives here rather than in `constant/physicalProperties` because for a passive scalar it is a coefficient of the transport equation, not a property the viscosity model knows about - the same choice OpenFOAM's own `scalarTransport` function object makes with its `alphal`. |
 | `Prt` | `scalar` | `0.85` | Turbulent Prandtl number. Only read when `solveEnergy` is on, and only has an effect when a RAS model makes `nut` non-zero. Must be positive. |
+| `limitMagImplicit` | `Switch` | `yes` | Also apply every `limitMag` constraint on `U` (in `system/fvConstraints`) as an implicit drag, so the limit reaches pressure and flux and the outer iterations converge while it is active (section 1.6). `no` leaves only the post-solve clip. Nothing changes where the limit is never reached. |
+| `limitMagGain` | `scalar` | `0.3` | Gain of the controller that sets that drag. 0.5 oscillated on the porous-blockage test; lower it to 0.1-0.2 if the logged `active cells` keeps changing. |
 | `residualControl` | `dictionary` | see below | Convergence thresholds. |
 | `residualFloor` | `scalar` | `1e-3` | Floor on each velocity component's residual normalisation, as a fraction of the largest velocity component's. A component that carries next to none of the flow (the cross-stream velocity of a periodic or symmetric case) otherwise has a normalisation made of round-off, so its residual stays O(1) and `residualControl` never fires although the flow has converged. `0` restores plain OpenFOAM normalisation. |
 
