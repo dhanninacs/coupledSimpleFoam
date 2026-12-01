@@ -94,6 +94,11 @@ pcorr  { solver AmgX; tolerance 1e-2; relTol 0; }   // with a topology changer
   the 2.1M-cell duct took 52.3 s against 49.7 s, the 80k-cell conjugate duct 5.4 s against 5.0 s,
   with the same iteration counts. The same key sets the scalar (`solver AmgX;`) and conjugate solves
   (`conjugateSmoother` overrides it for the conjugate one).
+- A strong implicit momentum source can go the other way. On the 2D porous-blockage tutorial
+  (`porosityForce`, Darcy `D 200`, 2,048 cells) GS ran every coupled solve to `maxLinearIter` and
+  diverged by the sixth outer iteration, while `amgxSmoother DILU` (32 outer iterations) or
+  `pseudoTransient yes; pseudoCo 20;` with GS (31) converged to the Eigen `SparseLU` answer. A 185k-cell
+  RANS wind case with a porous vegetation zone ran with GS and `pseudoTransient`.
 - `amgxConfig "..."` replaces the whole built-in configuration (an AmgX config string, outer scope
   `main`), for the coupled system (in `COUPLED`) or a scalar equation (in its `solvers` entry):
 
