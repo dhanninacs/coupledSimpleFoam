@@ -1,0 +1,154 @@
+#!/bin/sh
+#------------------------------------------------------------------------------
+# coupledSimpleFoam tutorial `porousBlockage` - fvModels and fvConstraints.
+#
+# This file is part of coupledSimpleFoam and is distributed under the GNU
+# General Public License version 3; see the LICENSE file at the root of this
+# repository.
+#
+# Usage
+#     ./Allrun
+#
+# Two serial runs on the same mesh, each well under a minute:
+#   1. the porous block alone (constant/fvModels, porosityForce);
+#   2. the same with an active limitMag (system/fvConstraints.limitMag), in
+#      the sub-directory limitMag/.
+# Exits non-zero if a step fails or a result is off its reference, so the
+# script is usable as a regression test (FoamWin issue #6).
+#------------------------------------------------------------------------------
+cd "${0%/*}" || exit 1
+
+if [ -z "$WM_PROJECT_DIR" ]
+then
+    echo "$0: the OpenFOAM environment is not set." 1>&2
+    echo "    Source the installation's etc/bashrc first, for example" 1>&2
+    echo "        . /opt/openfoam14/etc/bashrc" 1>&2
+    exit 1
+fi
+
+if ! command -v coupledSimpleFoam > /dev/null 2>&1
+then
+    echo "$0: coupledSimpleFoam is not on PATH." 1>&2
+    echo "    Build it with the repository's ./Allwmake first." 1>&2
+    exit 1
+fi
+
+# Always runs, and stops the script on the first failure (OpenFOAM's
+# runApplication skips existing logs and swallows the exit status).
+runApp()
+{
+    _app=$1
+    shift
+    echo "Running $_app on $PWD"
+    if ! "$_app" "$@" > "log.$_app" 2>&1
+    then
+        echo "$0: $_app FAILED; last 20 lines of log.$_app:" 1>&2
+        tail -20 "log.$_app" 1>&2
+        exit 1
+    fi
+}
+
+fail=0
+
+# check <what> <value> <reference> <relative tolerance>
+check()
+{
+    if awk -v v="$2" -v r="$3" -v t="$4" \
+        'BEGIN { d = v - r; if (d < 0) d = -d; exit !(v != "" && d <= t*r) }'
+    then
+        echo "  PASS  $1 = $2   (reference $3)"
+    else
+        echo "  FAIL  $1 = $2   (reference $3, tolerance $4)"
+        fail=1
+    fi
+}
+
+# results <case dir>: solve there, then print and check its numbers
+results()
+{
+    log=$1/log.coupledSimpleFoam
+
+    if ! grep -q "COUPLED solution converged" "$log"
+    then
+        echo "  FAIL  the solver did not converge; see $log"
+        fail=1
+    fi
+
+    if grep -q "never used" "$log"
+    then
+        echo "  FAIL  an fvModel or fvConstraint was reported unused; see $log"
+        fail=1
+    fi
+
+    iters=$(sed -n 's/.*COUPLED solution converged in \([0-9][0-9]*\) iterations.*/\1/p' "$log")
+    latest=$(cd "$1" && foamListTimes -latestTime 2>/dev/null | tail -1)
+
+    (cd "$1" && foamPostProcess -latestTime \
+        -func "patchAverage(patch=inlet,fields=(p))" > log.patchAverage 2>&1)
+    pIn=$(sed -n 's/.*areaAverage(inlet) of p = *//p' "$1/log.patchAverage" \
+          | tail -1)
+
+    if [ -n "$2" ]
+    then
+        python3 ../../tools/porous_blockage_check.py "$1" "$latest" \
+            porousBlockage "$2" > "$1/log.check" 2>&1 || fail=1
+    else
+        python3 ../../tools/porous_blockage_check.py "$1" "$latest" \
+            porousBlockage > "$1/log.check" 2>&1 || fail=1
+    fi
+    sed 's/^/  /' "$1/log.check"
+
+    zoneU=$(sed -n 's/^mean |U| in porousBlockage = \([0-9.]*\) .*/\1/p' \
+            "$1/log.check")
+
+    echo "  Outer iterations to convergence : $iters   (expected $3)"
+    check "inlet pressure (m^2/s^2)" "$pIn" "$4" 0.01
+    check "mean |U| in the porous zone (m/s)" "$zoneU" "$5" 0.01
+
+    [ "$iters" = "$3" ] || \
+        echo "  NOTE: iteration count differs from the reference value of $3."
+}
+
+#------------------------------------------------------------------------------
+# Mesh, shared by both runs
+#------------------------------------------------------------------------------
+runApp blockMesh
+runApp createZones
+
+rm -rf 0 limitMag
+cp -r 0.orig 0
+
+# The second run's case: same mesh and fields, plus the limitMag constraint
+mkdir limitMag
+cp -r 0.orig limitMag/0
+cp -r constant system limitMag/
+cp system/fvConstraints.limitMag limitMag/system/fvConstraints
+
+#------------------------------------------------------------------------------
+# Solve
+#------------------------------------------------------------------------------
+runApp coupledSimpleFoam
+(cd limitMag && runApp coupledSimpleFoam) || exit 1
+
+#------------------------------------------------------------------------------
+# Report
+#------------------------------------------------------------------------------
+echo
+echo "===================================================================="
+echo "porousBlockage - porous block in a channel, Re = 200, laminar"
+echo "--------------------------------------------------------------------"
+echo "1. porosityForce (Darcy D = 200); without it |U| = 1 everywhere"
+echo "   and the inlet pressure is 0"
+results . "" 32 0.255526 0.705035
+echo "--------------------------------------------------------------------"
+echo "2. porosityForce + limitMag max 1.15 (implicit limiter)"
+results limitMag 1.15 188 0.346082 0.725766
+echo "===================================================================="
+
+if [ $fail -ne 0 ]
+then
+    echo "$0: one or more checks FAILED" 1>&2
+    exit 1
+fi
+
+#------------------------------------------------------------------------------

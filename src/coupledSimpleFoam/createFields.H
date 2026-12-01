@@ -81,6 +81,29 @@ volVectorField U
 // The momentum-transport model owns nut/k/epsilon/omega and every wall
 // function attached to them, so laminar / kEpsilon / kOmegaSST / realizableKE
 // / Spalart-Allmaras / ... all become available without any further code.
+//
+// Optional constant/fvModels and system/fvConstraints (porosityForce,
+// semiImplicitSource, limitMag, ...) come first.  Both are mesh objects, so
+// these are the same instances the momentum-transport model looks up for its
+// own k/epsilon/omega sources and constraints.  The momentum sources go into
+// the coupled momentum rows (FoamWin issue #6); see the momentum operator in
+// the main loop.
+//
+// The models themselves live in libfvModels / libfvConstraints, which nothing
+// else in this executable links, so load them here, as foamRun gets them
+// through its solver module.  It has to happen before the momentum-transport
+// model is constructed: a RAS model can create the mesh objects while it is
+// being set up, and one created before the library is loaded fails with
+// "Unknown model type" (kEpsilon with a limitMag constraint did).  Loading by
+// name (".so" maps to ".dll" on Windows) also works where the linker would
+// drop an unreferenced DLL import.  A case's own `libs` entries still work as
+// usual for models from other libraries.
+libs.open("libfvModels.so");
+libs.open("libfvConstraints.so");
+
+Foam::fvModels& fvModels(Foam::fvModels::New(mesh));
+Foam::fvConstraints& fvConstraints(Foam::fvConstraints::New(mesh));
+
 Info<< "Constructing viscosity and momentum transport models" << nl << endl;
 
 autoPtr<viscosityModel> viscosity(viscosityModel::New(mesh));

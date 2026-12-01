@@ -115,10 +115,12 @@ in `controlDict` does not terminate the run - `nOuterIterations` does.
 **Field state to assembled system.**
 
 1. **Momentum operator.** An unrelaxed
-   `fvVectorMatrix UEqn(fvm::div(phi, U) + momentumTransport->divDevSigma(U))`
-   - the stock `incompressibleFluid` momentum predictor without `ddt`, MRF or
-   `fvModels`, and with no equation relaxation, because a coupled solve has no
-   relaxation factor.
+   `fvVectorMatrix UEqn(fvm::div(phi, U) + momentumTransport->divDevSigma(U)
+   == fvModels.source(U))`, then `fvConstraints.constrain(UEqn)` - the stock
+   `incompressibleFluid` momentum predictor without `ddt` and MRF, and with no
+   equation relaxation, because a coupled solve has no relaxation factor.
+   Field constraints (`fvConstraints.constrain(U)`) run after the flux rebuild
+   (step 5 below), on `U` only.
 2. **`aP`** = `UEqn.diag()` broadcast to all three components, plus
    `UEqn.internalCoeffs()` accumulated onto the patch face-cells. This
    reproduces what `fvMatrix::A()` computes, in the pre-division form the
@@ -1224,9 +1226,10 @@ Good first contributions. Each is a documented rough edge with a known fix.
   fully explicit and lagged one outer iteration, with no
   `nNonOrthogonalCorrectors` equivalent. On strongly non-orthogonal meshes
   this is the accuracy and robustness ceiling.
-- **`fvModels` / `fvConstraints` support.** Currently not assembled at all,
-  and not warned about, so porous zones, momentum sources and MRF are silently
-  ignored if a case provides them.
+- **MRF.** Not assembled and not warned about. (`fvModels` /
+  `fvConstraints` are applied since FoamWin issue #6; constraints that fix
+  values inside the domain, such as `fixedValueConstraint` on `U` or
+  `meanVelocityForce`, are still untested.)
 
 Several of these interact with the fixed COO sparsity pattern, so check
 section 2.1 before starting.

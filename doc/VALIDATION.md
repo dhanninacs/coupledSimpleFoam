@@ -1195,9 +1195,10 @@ should be assumed untested.
 
 ### Assembled terms that are absent
 
-- **No `fvModels`, no `fvConstraints`.** `fvOptions`-style momentum sources,
-  porous zones and turbulence sources are unsupported and silently not
-  assembled.
+- **`fvModels` and `fvConstraints` are checked on two cases only**: a 2D
+  laminar porous blockage against SIMPLE, and a 3D RANS urban wind case with a
+  porous vegetation zone (FoamWin issue #6). See doc/USAGE.md 1.6 for what
+  differs from SIMPLE.
 - **No MRF, no mesh motion, no dynamic mesh.**
 - **No `adjustPhi`.** A closed or fixed-flux domain with an inconsistent
   inflow/outflow balance produces a singular continuity block; the
