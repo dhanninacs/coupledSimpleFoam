@@ -30,6 +30,8 @@ COUPLED
     // amgxPrecision mixed is refused: AmgX 2.5's mixed mode fails here
     pcReuseInterval  8;         // rebuild the AMG hierarchy every 8 solves
     amgxReuse        resetup;   // refresh its values in between (default)
+    // relTolReduction 0.05;   // cut each solve's own initial residual 20x;
+    //                         // relTol is then the floor against |b|
     // amgxConfig    "...";     // a full AmgX config; outer scope "main"
 
     solveEnergy      yes;
@@ -46,6 +48,14 @@ COUPLED
                                 // `conjugate timing:` line splitting the energy step
 }
 ```
+
+`relTolReduction` (default 0, off) asks each AmgX solve for a fixed reduction of its own
+initial residual, which is what AmgX's `RELATIVE_INI_CORE` test measures. `relTol` then
+acts as a floor against |b|, as in the PETSc path: when the warm start is already within
+`relTol`*|b|, the solve is skipped and returns zero iterations. It must be below 1.
+
+The backend accepts any interleaved block size, not only the 4x4 p-U blocks: a scalar
+system (block size 1) is uploaded as 1x1 blocks.
 
 The temperature of a non-conjugate case goes to the GPU with
 `T { solver AmgX; tolerance 1e-12; relTol 0; maxIter 1000; }`.
