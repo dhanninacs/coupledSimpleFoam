@@ -37,6 +37,7 @@ Description
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <sstream>
 
 #include <amgx_c.h>
@@ -76,6 +77,8 @@ Foam::amgxCoupledSolver::amgxCoupledSolver(const dictionary& dict)
 :
     name_("AmgX"),
     relTolerance_(dict.lookupOrDefault<scalar>("relTol", 1e-6)),
+    relTolReduction_(dict.lookupOrDefault<scalar>("relTolReduction", 0)),
+    floorRelTol_(dict.lookupOrDefault<scalar>("relTol", 1e-12)),
     maxIter_(dict.lookupOrDefault<label>("maxLinearIter", 500)),
     pcReuseInterval_(dict.lookupOrDefault<label>("pcReuseInterval", 1)),
     reuse_(dict.lookupOrDefault<word>("amgxReuse", "resetup")),
@@ -101,6 +104,7 @@ Foam::amgxCoupledSolver::amgxCoupledSolver(const dictionary& dict)
     rhs_(nullptr),
     sol_(nullptr),
     solver_(nullptr),
+    blockSize_(0),
     nBlockRows_(0),
     nCoo_(-1),
     nSolves_(0),
@@ -126,6 +130,16 @@ Foam::amgxCoupledSolver::amgxCoupledSolver(const dictionary& dict)
         FatalErrorInFunction
             << "pcReuseInterval must be >= 1 (got " << pcReuseInterval_ << ")"
             << exit(FatalError);
+    }
+    if (relTolReduction_ > 0)
+    {
+        if (relTolReduction_ >= 1)
+        {
+            FatalErrorInFunction
+                << "relTolReduction must be below 1 (got " << relTolReduction_
+                << ")" << exit(FatalError);
+        }
+        relTolerance_ = relTolReduction_;
     }
     if (reuse_ != "none" && reuse_ != "resetup")
     {
@@ -159,7 +173,13 @@ Foam::amgxCoupledSolver::amgxCoupledSolver(const dictionary& dict)
 
     Info<< "AmgX backend: " << (mixed_ ? "mixed (dDFI)" : "double (dDDI)")
         << " precision, preconditioner rebuilt every " << pcReuseInterval_
-        << " solve(s), reuse " << reuse_ << endl;
+        << " solve(s), reuse " << reuse_;
+    if (relTolReduction_ > 0)
+    {
+        Info<< ", relTolReduction " << relTolReduction_ << " (floor relTol "
+            << floorRelTol_ << " of |b|)";
+    }
+    Info<< endl;
 }
 
 
@@ -183,13 +203,14 @@ Foam::amgxCoupledSolver::~amgxCoupledSolver()
 void Foam::amgxCoupledSolver::buildPattern(const coupledLinearSystem& sys)
 {
     const label bs = sys.blockSize();
-    if (bs != 4 || sys.nLocalRows() % bs != 0)
+    if (bs < 1 || sys.nLocalRows() % bs != 0)
     {
         FatalErrorInFunction
-            << "expected an interleaved block-4 system, got block size " << bs
+            << "expected an interleaved block system, got block size " << bs
             << " and " << sys.nLocalRows() << " rows" << exit(FatalError);
     }
 
+    blockSize_ = bs;
     nBlockRows_ = sys.nLocalRows()/bs;
     nCoo_ = sys.nEntries();
 
@@ -268,7 +289,8 @@ void Foam::amgxCoupledSolver::buildPattern(const coupledLinearSystem& sys)
     }
 
     Info<< "AmgX block system: " << nBlockRows_ << " block rows, " << nnzb
-        << " 4x4 blocks from " << nCoo_ << " triplets" << endl;
+        << " " << bs << "x" << bs << " blocks from " << nCoo_ << " triplets"
+        << endl;
 }
 
 
@@ -277,7 +299,7 @@ void Foam::amgxCoupledSolver::fillValues(const coupledLinearSystem& sys)
     // Parallel over block rows: each thread zeroes and fills only the blocks
     // of its own rows, so there are no write conflicts.
     const scalar* v = sys.valData();
-    const int bb = 16;
+    const int bb = static_cast<int>(blockSize_*blockSize_);
     #pragma omp parallel for schedule(static)
     for (label br = 0; br < nBlockRows_; br++)
     {
@@ -379,6 +401,25 @@ Foam::label Foam::amgxCoupledSolver::solve
     fillValues(sys);
     const auto t1 = clock::now();
 
+    // PETSc's floor (petscCoupledSolver: rtol = max(relTol, relTolReduction
+    // *r0/|b|)): a warm start already within relTol*|b| is returned as it is.
+    if (relTolReduction_ > 0)
+    {
+        scalarField Ax;
+        sys.multiply(x, Map<scalar>(), Ax);
+        scalar r2 = 0;
+        scalar b2 = 0;
+        forAll(Ax, i)
+        {
+            r2 += sqr(sys.rhs()[i] - Ax[i]);
+            b2 += sqr(sys.rhs()[i]);
+        }
+        if (b2 > 0 && std::sqrt(r2) <= floorRelTol_*std::sqrt(b2))
+        {
+            return 0;
+        }
+    }
+
     const int n = static_cast<int>(nBlockRows_);
     const int nnzb = rowPtr_[nBlockRows_];
     const void* data =
@@ -392,7 +433,8 @@ Foam::label Foam::amgxCoupledSolver::solve
         (
             AMGX_matrix_upload_all
             (
-                A, n, nnzb, 4, 4, rowPtr_.data(), colIdx_.data(), data, nullptr
+                A, n, nnzb, int(blockSize_), int(blockSize_), rowPtr_.data(),
+                colIdx_.data(), data, nullptr
             ),
             "matrix_upload_all"
         );
@@ -425,8 +467,9 @@ Foam::label Foam::amgxCoupledSolver::solve
     const auto t3 = clock::now();
 
     static_assert(sizeof(scalar) == sizeof(double), "scalar must be double");
-    check(AMGX_vector_upload(b, n, 4, sys.rhs().cdata()), "vector_upload rhs");
-    check(AMGX_vector_upload(s, n, 4, x.cdata()), "vector_upload x");
+    const int bsi = static_cast<int>(blockSize_);
+    check(AMGX_vector_upload(b, n, bsi, sys.rhs().cdata()), "vector_upload rhs");
+    check(AMGX_vector_upload(s, n, bsi, x.cdata()), "vector_upload x");
 
     AMGX_solver_handle slv = static_cast<AMGX_solver_handle>(solver_);
     check(AMGX_solver_solve(slv, b, s), "solver_solve");

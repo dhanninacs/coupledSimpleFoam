@@ -81,6 +81,16 @@ class amgxCoupledSolver
         word name_;
 
         scalar relTolerance_;
+
+        //- relTolReduction > 0 (the conjugate temperature system's default):
+        //  each solve cuts its OWN initial residual by this factor, which is
+        //  what AmgX's RELATIVE_INI_CORE test already measures, so it becomes
+        //  the AmgX tolerance.  relTol is then PETSc's floor against |b|
+        //  (floorRelTol_): a system whose warm start is already below
+        //  floorRelTol_*|b| is not solved at all, as PETSc returns at once.
+        scalar relTolReduction_;
+        scalar floorRelTol_;
+
         label maxIter_;
         label pcReuseInterval_;
         word reuse_;
@@ -97,7 +107,9 @@ class amgxCoupledSolver
         void* sol_;
         void* solver_;
 
-        //- Block pattern, built on the first solve
+        //- Block pattern, built on the first solve: block size 4 for the
+        //  interleaved p-U system, 1 for the conjugate temperature system
+        label blockSize_;
         label nBlockRows_;
         label nCoo_;
         std::vector<int> rowPtr_;
