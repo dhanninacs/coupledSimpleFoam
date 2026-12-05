@@ -187,6 +187,25 @@ discarded. On a GPU with slow FP64 the setup and Krylov parts dominate: try
 `conjugateRelTol 1e-3`, which reached the same answer (6e-9 relative) in the same
 number of outer iterations on that duct.
 
+## External RANS: wind around buildings (2026-12-05)
+
+On OpenFOAM's `windAroundBuildings` tutorial with a porous vegetation zone (185k
+cells, `kEpsilon`; FoamWin #6), a run with `pseudoCo 50` and AmgX's default tolerance
+took 0.975 s per outer iteration and stalled at `Ux` 5e-2, where `foamRun` takes 0.323 s
+per iteration and levels off at 2.5e-3. Two settings fix it: `pseudoCo 5` (the stall
+level follows `pseudoCo`, on PETSc as well, so it is the outer loop and not the GPU) and
+`relTolReduction 0.1`. The run then takes 0.509 s per iteration and reaches the
+case's plateau (`Ux` 2.6e-3, `k` 3.5e-3; the wake never settles, for any steady solver)
+in about 51 s against `foamRun`'s 81 s. The full recipe and tables are in
+[USAGE.md section 4.8](USAGE.md#48-external-rans-on-the-gpu-wind-around-buildings).
+
+Of the 0.509 s, the GPU's setup, upload and solve are about 0.11 s; OpenFOAM's serial
+momentum operator and `kEpsilon` update are 0.25 s, as in `foamRun`. The host-side
+coupled work was cut from 0.13 to 0.08 s per iteration with the matrix bit for bit
+unchanged: the cell and internal-face assembly loops fill their triplets in parallel at
+precomputed positions, and a serial run's residuals skip the off-rank column scan and
+read the matrix once for both of their products.
+
 ## Building
 
 Linux: build AmgX (`cmake -DCMAKE_CUDA_ARCHITECTURES=<sm> -DCMAKE_NO_MPI=True`,

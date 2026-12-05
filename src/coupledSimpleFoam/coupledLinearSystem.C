@@ -191,6 +191,27 @@ void Foam::coupledLinearSystem::multiply
     result.setSize(nLocalRows_);
     groupByRow();
 
+    gatherValues();
+
+    // A serial run (one rank owns every row) has no off-rank column: the
+    // product is a plain CSR loop, without the per-entry ownership test and
+    // the scan below, which on a 185k-cell RANS case cost as much as the
+    // product itself (two calls per outer iteration over ~20M entries).
+    if (rowStart_ == 0 && nLocalRows_ == nGlobalRows_)
+    {
+        #pragma omp parallel for schedule(static)
+        for (label i = 0; i < nLocalRows_; i++)
+        {
+            scalar s = 0.0;
+            for (label q = rowFirst_[i]; q < rowFirst_[i + 1]; q++)
+            {
+                s += valsByRow_[q]*xLocal[colsByRow_[q]];
+            }
+            result[i] = s;
+        }
+        return;
+    }
+
     // Off-rank columns must all have values; checked here, outside the
     // parallel loop, where a fatal error cannot be raised.
     forAll(cols_, k)
@@ -204,7 +225,6 @@ void Foam::coupledLinearSystem::multiply
         }
     }
 
-    gatherValues();
     #pragma omp parallel for schedule(static)
     for (label i = 0; i < nLocalRows_; i++)
     {
@@ -218,6 +238,46 @@ void Foam::coupledLinearSystem::multiply
         }
         result[i] = s;
     }
+}
+
+
+bool Foam::coupledLinearSystem::multiplyBoth
+(
+    const scalarField& xLocal,
+    const FixedList<scalar, 4>& xRef,
+    scalarField& result,
+    scalarField& resultRef
+) const
+{
+    if (!(rowStart_ == 0 && nLocalRows_ == nGlobalRows_))
+    {
+        return false;
+    }
+
+    result.setSize(nLocalRows_);
+    resultRef.setSize(nLocalRows_);
+    groupByRow();
+    gatherValues();
+
+    // One pass over the row-ordered values and columns for both products:
+    // the two separate loops each read the same ~20M entries.
+    #pragma omp parallel for schedule(static)
+    for (label i = 0; i < nLocalRows_; i++)
+    {
+        scalar s = 0.0;
+        scalar sRef = 0.0;
+        for (label q = rowFirst_[i]; q < rowFirst_[i + 1]; q++)
+        {
+            const label c = colsByRow_[q];
+            const scalar v = valsByRow_[q];
+            s += v*xLocal[c];
+            sRef += v*xRef[c % blockSize_];
+        }
+        result[i] = s;
+        resultRef[i] = sRef;
+    }
+
+    return true;
 }
 
 
