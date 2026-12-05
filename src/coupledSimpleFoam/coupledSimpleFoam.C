@@ -197,6 +197,7 @@ int main(int argc, char *argv[])
     const scalar pseudoCo =
         coupledDict.lookupOrDefault<scalar>("pseudoCo", 200.0);
 
+
     // Scale factor on the Rhie-Chow D_f = V/aP.  1 is the natural coupled
     // value (no relaxation exists in a coupled solve).  Segregated SIMPLE
     // implicitly uses alpha_U*V/aP because rAU = 1/UEqn.A() is taken from
@@ -488,34 +489,62 @@ int main(int argc, char *argv[])
     // OpenFOAM-style normalised residual, per block component
     auto blockResiduals = [&](const scalarField& xv, FixedList<scalar, 4>& res)
     {
-        sys.multiply(xv, xRemote, Ax);
+        // Per-cell sums with OpenMP reductions: plain scalars, one per block
+        // component (blockSize is 4).
+        const label nC = mesh.nCells();
+        const scalar* xp = xv.cdata();
 
         FixedList<scalar, 4> xRef(0.0);
-        for (label c = 0; c < blockSize; c++)
         {
-            scalar s = 0.0;
-            for (label celli = 0; celli < mesh.nCells(); celli++)
+            scalar s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            #pragma omp parallel for schedule(static) reduction(+:s0,s1,s2,s3)
+            for (label celli = 0; celli < nC; celli++)
             {
-                s += xv[blockSize*celli + c];
+                const scalar* xc = xp + blockSize*celli;
+                s0 += xc[0];
+                s1 += xc[1];
+                s2 += xc[2];
+                s3 += xc[3];
             }
-            reduce(s, sumOp<scalar>());
-            xRef[c] = s/max(scalar(globalCells.size()), 1.0);
+            const scalar s[4] = {s0, s1, s2, s3};
+            for (label c = 0; c < blockSize; c++)
+            {
+                scalar sc = s[c];
+                reduce(sc, sumOp<scalar>());
+                xRef[c] = sc/max(scalar(globalCells.size()), 1.0);
+            }
         }
 
-        sys.multiplyUniform(xRef, AxRef);
+        if (!sys.multiplyBoth(xv, xRef, Ax, AxRef))
+        {
+            sys.multiply(xv, xRemote, Ax);
+            sys.multiplyUniform(xRef, AxRef);
+        }
 
         FixedList<scalar, 4> num(0.0);
         FixedList<scalar, 4> den(0.0);
-
-        for (label celli = 0; celli < mesh.nCells(); celli++)
         {
-            for (label c = 0; c < blockSize; c++)
+            const scalar* bp = sys.rhs().cdata();
+            const scalar* ap = Ax.cdata();
+            const scalar* rp = AxRef.cdata();
+            scalar n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+            scalar d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+            #pragma omp parallel for schedule(static) \
+                reduction(+:n0,n1,n2,n3,d0,d1,d2,d3)
+            for (label celli = 0; celli < nC; celli++)
             {
-                const label i = blockSize*celli + c;
-                num[c] += mag(sys.rhs()[i] - Ax[i]);
-                den[c] +=
-                    mag(Ax[i] - AxRef[i]) + mag(sys.rhs()[i] - AxRef[i]);
+                const label i = blockSize*celli;
+                n0 += mag(bp[i] - ap[i]);
+                n1 += mag(bp[i+1] - ap[i+1]);
+                n2 += mag(bp[i+2] - ap[i+2]);
+                n3 += mag(bp[i+3] - ap[i+3]);
+                d0 += mag(ap[i] - rp[i]) + mag(bp[i] - rp[i]);
+                d1 += mag(ap[i+1] - rp[i+1]) + mag(bp[i+1] - rp[i+1]);
+                d2 += mag(ap[i+2] - rp[i+2]) + mag(bp[i+2] - rp[i+2]);
+                d3 += mag(ap[i+3] - rp[i+3]) + mag(bp[i+3] - rp[i+3]);
             }
+            num[0] = n0; num[1] = n1; num[2] = n2; num[3] = n3;
+            den[0] = d0; den[1] = d1; den[2] = d2; den[3] = d3;
         }
 
         for (label c = 0; c < blockSize; c++)
@@ -830,92 +859,139 @@ int main(int argc, char *argv[])
             //      below (aP is the sum of the two and is used for Df only).
             const scalarField& diag = UEqn.diag();
 
-            for (label celli = 0; celli < mesh.nCells(); celli++)
+            // The cell and internal-face loops below have a fixed number of
+            // entries per item, so each reserves its block with extend() and
+            // fills it in parallel at the index add() would have used: the
+            // triplets, and so every backend's matrix, are bit-for-bit what
+            // the serial loops produced.  Right-hand-side updates that two
+            // faces can share stay in a serial loop, in face order.
+            label solvedC[3];
+            label nS = 0;
+            for (label c = 0; c < 3; c++)
             {
-                const label r0 = blockSize*gCell[celli];
+                if (solveComp[c]) solvedC[nS++] = c;
+            }
 
-                for (label c = 0; c < 3; c++)
+            const label nCells = mesh.nCells();
+            const label nIntFaces = own.size();
+            const scalar* dtp = dtauDiag.cdata();
+
+            {
+                const label k0 = sys.extend(3*nCells);
+                scalarField& rhs = sys.rhs();
+                const label rs = sys.rowStart();
+
+                #pragma omp parallel for schedule(static)
+                for (label celli = 0; celli < nCells; celli++)
                 {
-                    if (!solveComp[c])
-                    {
-                        // empty direction: U_c = 0
-                        sys.add(r0 + c, r0 + c, 1.0);
-                        continue;
-                    }
+                    const label r0 = blockSize*gCell[celli];
+                    label k = k0 + 3*celli;
 
-                    sys.add(r0 + c, r0 + c, diag[celli] + dtauDiag[celli]);
-                    sys.addRhs(r0 + c, Usrc[celli][c]);
-
-                    if (pseudoTransient)
+                    for (label c = 0; c < 3; c++)
                     {
-                        sys.addRhs(r0 + c, dtauDiag[celli]*U[celli][c]);
+                        if (!solveComp[c])
+                        {
+                            // empty direction: U_c = 0
+                            sys.set(k++, r0 + c, r0 + c, 1.0);
+                            continue;
+                        }
+
+                        sys.set(k++, r0 + c, r0 + c, diag[celli] + dtp[celli]);
+                        rhs[r0 + c - rs] += Usrc[celli][c];
+
+                        if (pseudoTransient)
+                        {
+                            rhs[r0 + c - rs] += dtp[celli]*U[celli][c];
+                        }
                     }
                 }
             }
 
             // ---- momentum off-diagonals, internal faces
-            forAll(own, facei)
             {
-                const label rO = blockSize*gCell[own[facei]];
-                const label rN = blockSize*gCell[nei[facei]];
+                const label k0 = sys.extend(2*nS*nIntFaces);
 
-                for (label c = 0; c < 3; c++)
+                #pragma omp parallel for schedule(static)
+                for (label facei = 0; facei < nIntFaces; facei++)
                 {
-                    if (!solveComp[c]) continue;
+                    const label rO = blockSize*gCell[own[facei]];
+                    const label rN = blockSize*gCell[nei[facei]];
+                    label k = k0 + 2*nS*facei;
 
-                    sys.add(rO + c, rN + c, upper[facei]);
-                    sys.add(rN + c, rO + c, lower[facei]);
+                    for (label j = 0; j < nS; j++)
+                    {
+                        const label c = solvedC[j];
+                        sys.set(k++, rO + c, rN + c, upper[facei]);
+                        sys.set(k++, rN + c, rO + c, lower[facei]);
+                    }
                 }
             }
 
             // ---- implicit pressure gradient, internal faces
             //      row(u_P) += Sf.c*(w p_P + (1-w) p_N); row(u_N) -= same
-            forAll(own, facei)
             {
-                const label rO = blockSize*gCell[own[facei]];
-                const label rN = blockSize*gCell[nei[facei]];
-                const scalar wf = w[facei];
-                const vector& Sff = Sf[facei];
+                const label k0 = sys.extend(4*nS*nIntFaces);
 
-                for (label c = 0; c < 3; c++)
+                #pragma omp parallel for schedule(static)
+                for (label facei = 0; facei < nIntFaces; facei++)
                 {
-                    if (!solveComp[c]) continue;
+                    const label rO = blockSize*gCell[own[facei]];
+                    const label rN = blockSize*gCell[nei[facei]];
+                    const scalar wf = w[facei];
+                    const vector& Sff = Sf[facei];
+                    label k = k0 + 4*nS*facei;
 
-                    sys.add(rO + c, rO + 3,  Sff[c]*wf);
-                    sys.add(rO + c, rN + 3,  Sff[c]*(1.0 - wf));
-                    sys.add(rN + c, rO + 3, -Sff[c]*wf);
-                    sys.add(rN + c, rN + 3, -Sff[c]*(1.0 - wf));
+                    for (label j = 0; j < nS; j++)
+                    {
+                        const label c = solvedC[j];
+                        sys.set(k++, rO + c, rO + 3,  Sff[c]*wf);
+                        sys.set(k++, rO + c, rN + 3,  Sff[c]*(1.0 - wf));
+                        sys.set(k++, rN + c, rO + 3, -Sff[c]*wf);
+                        sys.set(k++, rN + c, rN + 3, -Sff[c]*(1.0 - wf));
+                    }
                 }
             }
 
             // ---- continuity rows, internal faces
-            forAll(own, facei)
             {
-                const label rO = blockSize*gCell[own[facei]];
-                const label rN = blockSize*gCell[nei[facei]];
-                const scalar wf = w[facei];
-                const vector& Sff = Sf[facei];
+                const label k0 = sys.extend((4*nS + 4)*nIntFaces);
 
-                const scalar Cf = Df[facei]*magSf[facei]*nodc[facei];
-                const scalar gl = Df[facei]*(gradPf[facei] & Seff[facei]);
-
-                for (label c = 0; c < 3; c++)
+                #pragma omp parallel for schedule(static)
+                for (label facei = 0; facei < nIntFaces; facei++)
                 {
-                    if (!solveComp[c]) continue;
+                    const label rO = blockSize*gCell[own[facei]];
+                    const label rN = blockSize*gCell[nei[facei]];
+                    const scalar wf = w[facei];
+                    const vector& Sff = Sf[facei];
+                    label k = k0 + (4*nS + 4)*facei;
 
-                    sys.add(rO + 3, rO + c,  wf*Sff[c]);
-                    sys.add(rO + 3, rN + c,  (1.0 - wf)*Sff[c]);
-                    sys.add(rN + 3, rO + c, -wf*Sff[c]);
-                    sys.add(rN + 3, rN + c, -(1.0 - wf)*Sff[c]);
+                    const scalar Cf = Df[facei]*magSf[facei]*nodc[facei];
+
+                    for (label j = 0; j < nS; j++)
+                    {
+                        const label c = solvedC[j];
+                        sys.set(k++, rO + 3, rO + c,  wf*Sff[c]);
+                        sys.set(k++, rO + 3, rN + c,  (1.0 - wf)*Sff[c]);
+                        sys.set(k++, rN + 3, rO + c, -wf*Sff[c]);
+                        sys.set(k++, rN + 3, rN + c, -(1.0 - wf)*Sff[c]);
+                    }
+
+                    sys.set(k++, rO + 3, rO + 3,  Cf);
+                    sys.set(k++, rO + 3, rN + 3, -Cf);
+                    sys.set(k++, rN + 3, rO + 3, -Cf);
+                    sys.set(k++, rN + 3, rN + 3,  Cf);
                 }
 
-                sys.add(rO + 3, rO + 3,  Cf);
-                sys.add(rO + 3, rN + 3, -Cf);
-                sys.add(rN + 3, rO + 3, -Cf);
-                sys.add(rN + 3, rN + 3,  Cf);
+                // lagged Rhie-Chow source: two faces may share a row
+                forAll(own, facei)
+                {
+                    const label rO = blockSize*gCell[own[facei]];
+                    const label rN = blockSize*gCell[nei[facei]];
+                    const scalar gl = Df[facei]*(gradPf[facei] & Seff[facei]);
 
-                sys.addRhs(rO + 3, -gl);
-                sys.addRhs(rN + 3,  gl);
+                    sys.addRhs(rO + 3, -gl);
+                    sys.addRhs(rN + 3,  gl);
+                }
             }
 
             // ---- boundary patches

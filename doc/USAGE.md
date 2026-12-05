@@ -1017,7 +1017,8 @@ converged answer is unchanged - it is a relaxation device, not a time-accurate
 scheme, and it is the coupled-solver analogue of under-relaxation.
 
 - **Lower `pseudoCo` means more damping.** `200` is the shipped value and is
-  what the 483k-cell 3-D measurements use. Values around 50 are more damped and
+  what the 483k-cell 3-D measurements use. External RANS (wind around
+  buildings) needs about `5`; section 4.8. Values around 50 are more damped and
   were measured to give lower momentum residuals at a fixed iteration cap on a
   RANS case, at the cost of more iterations to get there; `50` is also what the
   large-case configuration of section 3.6 runs at.
@@ -1376,6 +1377,65 @@ schedule has been allowed to run too loose - tighten `relTolMax` (and, if the
 forcing term is genuinely active, lower `relTolMin` so the floor allows the
 tighter solves the schedule is asking for), exactly as section 4.1 describes
 for a fixed loose `relTol`.
+
+### 4.8 External RANS on the GPU (wind around buildings)
+
+An outdoor wind case (`kEpsilon`, wall functions, a porous vegetation zone)
+needs two settings that the internal-flow defaults do not give it:
+
+```c++
+COUPLED
+{
+    linearSolver        AmgX;
+    pseudoTransient     yes;
+    pseudoCo            5;      // not the 200 default, nor 50
+    relTolReduction     0.1;    // each AmgX solve cuts its own residual 10x
+    residualControl { U 1e-5; p 1e-5; "(k|epsilon)" 1e-5; }
+}
+```
+
+**`pseudoCo` sets where the run stalls.** On OpenFOAM's `windAroundBuildings`
+tutorial with a `porosityForce` vegetation zone (185k cells, AmgX, 150 outer
+iterations) the momentum residual `Ux` stopped falling at a level set by
+`pseudoCo`, and so did the PETSc backend, so it is the outer iteration and not
+the GPU solve:
+
+| `pseudoCo` | 200 | 50 | 20 | 10 | 5 | 2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Ux` at iteration 150 | 8.0e-2 | 5.2e-2 | 2.8e-2 | 8.5e-3 | 2.7e-3 | 1.3e-3 |
+| `k` at iteration 150 | 1.1e-2 | 9.3e-3 | 8.8e-3 | 5.7e-3 | 3.6e-3 | 3.6e-3 |
+
+The flow behind the buildings never settles, so no steady solver converges
+this case: `foamRun -solver incompressibleFluid` levels off from about
+iteration 250 at `Ux` 2.5e-3 / `k` 4.5e-3 / `epsilon` 7.9e-3, and the coupled
+solver at `pseudoCo 5` from about iteration 100 at 2.6e-3 / 3.5e-3 / 7.5e-3.
+Judge such a case on its plateau and its fields, not on `residualControl`.
+Growing `pseudoCo` as the residual falls (switched evolution relaxation) was
+tried and made it worse: the Courant number rose to about 12 and the run
+settled on the higher plateau that belongs to that value.
+
+**`relTolReduction 0.1` halves the time per iteration.** AmgX's default
+`relTol 1e-6` solves each outer iteration about six orders down, which a
+damped outer loop does not use. With `relTolReduction 0.1` the residual
+history is unchanged and the mass imbalance at the plateau (`sum|div(phi)|`,
+525 m^3/s over the 1.35e7 m^3 domain) stays below `foamRun`'s (about 1060 on
+the same measure). At `pseudoCo 2` it rises to about 3000, which is one more
+reason to prefer 5.
+
+Measured on one RTX 4000 Ada (WSL2, 2026-12-05), serial:
+
+| Run | s per outer iteration | Reaches the plateau |
+| --- | ---: | --- |
+| AmgX, `pseudoCo 50`, default tolerance | 0.975 | never (stalls at `Ux` 5e-2) |
+| AmgX, `pseudoCo 5`, `relTolReduction 0.1` | 0.509 | ~iteration 100, ~51 s |
+| `foamRun` (SIMPLE, serial) | 0.323 | ~iteration 250, ~81 s |
+| coupled, PETSc, 8 ranks, default `relTol 1e-12` | 19.8 | - |
+
+The final fields agree with `foamRun`'s (mean `|U|` 7.169 against 7.178 m/s,
+max 21.16 against 21.13). Half of the remaining time per iteration is
+OpenFOAM's own serial work, the momentum operator (0.13 s) and the `kEpsilon`
+update (0.13 s), which `foamRun` pays as well; the GPU part (setup, upload,
+solve) is about 0.11 s.
 
 ---
 

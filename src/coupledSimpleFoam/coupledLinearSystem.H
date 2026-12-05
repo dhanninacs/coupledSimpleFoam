@@ -188,6 +188,32 @@ public:
                 vals_.append(v);
             }
 
+            //- Append n entries to be filled with set(); returns the index of
+            //  the first.  Lets a loop with a fixed number of entries per
+            //  item fill them in parallel, in the order add() would have.
+            inline label extend(const label n)
+            {
+                const label k0 = rows_.size();
+                rows_.setSize(k0 + n);
+                cols_.setSize(k0 + n);
+                vals_.setSize(k0 + n);
+                return k0;
+            }
+
+            //- Fill entry k of a block appended by extend()
+            inline void set
+            (
+                const label k,
+                const label gRow,
+                const label gCol,
+                const scalar v
+            )
+            {
+                rows_[k] = gRow;
+                cols_[k] = gCol;
+                vals_[k] = v;
+            }
+
             //- Add to the right-hand side
             inline void addRhs(const label gRow, const scalar v)
             {
@@ -216,6 +242,17 @@ public:
             (
                 const FixedList<scalar, 4>& xRef,
                 scalarField& result
+            ) const;
+
+            //- Both products above in one pass (serial runs only, where
+            //  every column is local).  Returns false, computing nothing,
+            //  in a parallel run.
+            bool multiplyBoth
+            (
+                const scalarField& xLocal,
+                const FixedList<scalar, 4>& xRef,
+                scalarField& result,
+                scalarField& resultRef
             ) const;
 };
 
