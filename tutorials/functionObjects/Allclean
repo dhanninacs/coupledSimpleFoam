@@ -1,0 +1,18 @@
+#!/bin/sh
+#------------------------------------------------------------------------------
+# coupledSimpleFoam tutorial `functionObjects` - clean run artefacts.
+#
+# This file is part of coupledSimpleFoam and is distributed under the GNU
+# General Public License version 3; see the LICENSE file at the root of this
+# repository.
+#------------------------------------------------------------------------------
+cd "${0%/*}" || exit 1
+
+if command -v foamListTimes > /dev/null 2>&1
+then
+    foamListTimes -rm > /dev/null 2>&1 || true
+fi
+
+rm -rf 0 capped noFO postProcessing constant/polyMesh log.*
+
+#------------------------------------------------------------------------------

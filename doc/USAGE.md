@@ -364,13 +364,15 @@ outer iteration. Practical consequences:
   the comparison.
 - The `solver incompressibleFluid;` entry that `foamRun` needs is ignored by
   `coupledSimpleFoam`, so it can stay.
-- **`functions { ... }` entries are not executed.** OpenFOAM triggers function
-  objects from `Time::run()`, and this solver's outer loop is bounded by
-  `nOuterIterations` rather than by the time loop, so it never calls it. Run
-  function objects afterwards on the written time directories with
-  `foamPostProcess` (section 7). Leaving a `functions` block in `controlDict`
-  is harmless - it is simply inert during the run, and is picked up normally
-  when the same case is run with `foamRun`.
+- **`functions { ... }` entries execute normally.** The solver drives
+  `runTime.functionObjects()` (`start()` before the outer loop, `execute()`
+  after each outer iteration's write step, and `end()` when the loop exits)
+  and records the coupled `U` and `p` residuals in OpenFOAM's `Residuals`
+  store alongside the segregated turbulence and energy fields. Function
+  objects with `writeControl writeTime` (such as `yPlus`, `age`, `sets` or
+  `volFieldValue`) run on intermediate write intervals and on the final
+  converged or iteration-capped state. Pass `-noFunctionObjects` on the
+  command line to skip them. Leaving `functions` absent incurs no overhead.
 
 ### 1.6 `fvModels` and `fvConstraints`
 
@@ -1686,14 +1688,18 @@ foamPostProcess -func sample -latestTime
 paraFoam
 ```
 
-**Function objects run afterwards, not during.** A `functions { ... }` block in
-`controlDict` is inert while `coupledSimpleFoam` runs (section 1.5), so
-quantities such as patch averages, forces or sampled lines are obtained by
-running `foamPostProcess` over the written time directories once the run has
-finished. In practice this costs nothing for a steady solver - the interesting
-value is the converged one - but it does mean **there is no per-iteration
-monitoring through function objects**. Use the residual and continuity lines in
-the log for that instead (section 6.2), which is what makes them worth reading.
+**Function objects run during the solve and afterwards.** A `functions { ... }`
+block in `controlDict` is driven through `runTime.functionObjects()` at every
+outer iteration (`start()` before the loop, `execute()` after each iteration's
+write step, `end()` on exit), honouring `-noFunctionObjects`. Coupled `U` and
+`p` residuals are registered in OpenFOAM's per-time-step `Residuals` store
+alongside the segregated turbulence and energy fields, so the `residuals`
+function object writes numeric columns for `p`, `U`, `k`, `epsilon`, `omega`
+and `T` under `postProcessing/residuals/`. Function objects configured with
+`writeControl writeTime` (`yPlus`, `age`, `sets`, `volFieldValue`, etc.)
+execute and write on scheduled `writeInterval` steps as well as on the final
+converged or iteration-capped write. `foamPostProcess` continues to work on the
+written time directories afterwards as usual.
 
 **Fields written** into each output time directory:
 
