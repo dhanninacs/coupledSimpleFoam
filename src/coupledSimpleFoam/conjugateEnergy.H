@@ -174,6 +174,11 @@ public:
     //- Assemble, solve and distribute T over all regions; records the
     //  residual for residualControl like fvMatrix::solve does
     void solve(const surfaceScalarField& phi, const volScalarField& alphaEff);
+
+    //- Report the largest T difference across each cyclic pair in every
+    //  region. On a conformal cyclic the two sides must agree; a large value
+    //  means the temperature is not periodic (the cyclic is not coupled).
+    void cyclicCheck() const;
 };
 
 } // End namespace Foam

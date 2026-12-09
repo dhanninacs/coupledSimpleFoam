@@ -784,6 +784,44 @@ void Foam::conjugateEnergy::assemble
 }
 
 
+void Foam::conjugateEnergy::cyclicCheck() const
+{
+    auto check = [](const fvMesh& mesh, const volScalarField& T, const word& region)
+    {
+        forAll(mesh.boundary(), pi)
+        {
+            const fvPatch& p = mesh.boundary()[pi];
+            if (p.size() == 0 || !isA<cyclicFvPatch>(p))
+            {
+                continue;
+            }
+            const cyclicFvPatch& c = refCast<const cyclicFvPatch>(p);
+            // one line per pair, not one per side
+            if (c.nbrPatchIndex() < pi)
+            {
+                continue;
+            }
+            const scalarField& a = T.boundaryField()[pi];
+            const scalarField& b = T.boundaryField()[c.nbrPatchIndex()];
+            scalar dmax = 0;
+            forAll(a, i)
+            {
+                dmax = max(dmax, mag(a[i] - b[i]));
+            }
+            Info<< "conjugate cyclic check: " << region << ' ' << p.name()
+                << " <-> " << mesh.boundary()[c.nbrPatchIndex()].name()
+                << ": max |T - T_nbr| = " << dmax << nl;
+        }
+    };
+
+    check(fluid_, Tf_, fluid_.name());
+    forAll(solids_, s)
+    {
+        check(solids_[s], Ts_[s], solids_[s].name());
+    }
+}
+
+
 void Foam::conjugateEnergy::residual(scalar& res, scalar& normFactor) const
 {
     // OpenFOAM's normalised residual (lduMatrix::solver::normFactor) of the

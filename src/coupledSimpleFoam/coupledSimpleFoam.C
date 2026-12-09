@@ -1777,6 +1777,11 @@ int main(int argc, char *argv[])
 
     runTime.functionObjects().end();
 
+    if (conjugate.valid())
+    {
+        conjugate->cyclicCheck();
+    }
+
     // Cyclic flux check: the face fluxes on the two sides of each cyclic pair
     // must be equal and opposite, or mass (and, in a conjugate case, the heat
     // it carries) is not conserved across the pair. Reported, not enforced.

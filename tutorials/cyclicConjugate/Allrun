@@ -1,0 +1,46 @@
+#!/bin/sh
+# cyclicConjugate - cyclic conjugate heat transfer regression.
+#
+# A fluid channel with a hot solid block attached to the inlet wall, periodic
+# in y. The fluid T at cyclic_lo and cyclic_hi must agree: the conjugate
+# energy system couples the cyclic pair like an internal face. The solver
+# prints `conjugate cyclic check: ... max |T - T_nbr| = ...`; a large value
+# means T is not periodic (the cyclic was treated as adiabatic).
+cd "${0%/*}" || exit 1
+
+if [ -z "$WM_PROJECT_DIR" ]; then
+    echo "$0: source the OpenFOAM etc/bashrc first." 1>&2
+    exit 1
+fi
+if ! command -v coupledSimpleFoam > /dev/null 2>&1; then
+    echo "$0: coupledSimpleFoam is not on PATH; run ./Allwmake first." 1>&2
+    exit 1
+fi
+
+rm -rf constant/polyMesh constant/fluid constant/solid constant/cellToRegion 0/cellToRegion [1-9]* postProcessing
+
+blockMesh > log.blockMesh 2>&1 || { echo "blockMesh failed"; tail -20 log.blockMesh; exit 1; }
+topoSet -dict system/topoSetDict > log.topoSet 2>&1 || { echo "topoSet failed"; tail -20 log.topoSet; exit 1; }
+splitMeshRegions -cellZones solid -defaultRegion fluid -noFields > log.splitMeshRegions 2>&1 \
+    || { echo "splitMeshRegions failed"; tail -20 log.splitMeshRegions; exit 1; }
+# splitMeshRegions writes only the region meshes; keep the region dictionaries
+# in constant/<region>.orig because it wipes the region directories.
+cp constant/fluid.orig/* constant/fluid/ || exit 1
+cp constant/solid.orig/* constant/solid/ || exit 1
+coupledSimpleFoam -region fluid > log.coupledSimpleFoam 2>&1 || { echo "solver failed"; tail -30 log.coupledSimpleFoam; exit 1; }
+
+grep -q "COUPLED solution converged" log.coupledSimpleFoam \
+    || { echo "FAIL cyclicConjugate: did not converge"; exit 1; }
+
+maxd=$(grep "conjugate cyclic check: fluid" log.coupledSimpleFoam | sed 's/.*= //' | sort -g | tail -1)
+if [ -z "$maxd" ]; then
+    echo "FAIL cyclicConjugate: no conjugate cyclic check in the log"; exit 1
+fi
+if ! awk -v x="$maxd" 'BEGIN { exit !(x < 1e-8) }'; then
+    echo "FAIL cyclicConjugate: max |T - T_nbr| = $maxd across the cyclic pair"; exit 1
+fi
+
+grep -q "cyclic flux check" log.coupledSimpleFoam \
+    || { echo "FAIL cyclicConjugate: no cyclic flux check"; exit 1; }
+
+echo "PASS  cyclicConjugate (max |T - T_nbr| = $maxd)"
