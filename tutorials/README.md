@@ -1,6 +1,6 @@
 # coupledSimpleFoam tutorials
 
-Six self-contained cases for `coupledSimpleFoam`, the steady-state
+Eight self-contained cases for `coupledSimpleFoam`, the steady-state
 incompressible solver that assembles momentum and continuity into a single
 implicitly coupled linear system (block size 4, unknowns interleaved
 `[u, v, w, p]` per cell).
@@ -17,6 +17,8 @@ installed, and nothing else. Each carries its own `Allrun`, `Allclean` and
 | [`stripChannelRAS`](stripChannelRAS/) | 10 920 | the 2-D channel with kOmegaSST | RANS setup: `k`/`omega`/`nut`, wall functions, `wallDist`, segregated residual controls | about a minute |
 | [`porousBlockage`](porousBlockage/) | 2 048 | 2-D channel with a porous block, Re = 200, laminar | `fvModels` (`porosityForce`) and `fvConstraints` (`limitMag`, implicit), gated against reference values | a few seconds |
 | [`heatedDuct`](heatedDuct/) | 8 000 | plane channel with isothermal walls, Re = 20, Pr = 7, laminar | `solveEnergy`, thermal boundary conditions, the energy-balance log line, and the Nu = 7.54 physics gate | a few seconds |
+| [`functionObjects`](functionObjects/) | 480 | 2-D RANS channel | runtime `controlDict` function objects, the coupled `U`/`p` residual store, `writeControl writeTime` on the final step | a few seconds |
+| [`cyclicConjugate`](cyclicConjugate/) | 1 600 | periodic conjugate channel with a hot solid block | cyclic patches in the p-U system and in the combined fluid/solid temperature system; the `conjugate cyclic check` line | a few seconds |
 
 ## Running them
 

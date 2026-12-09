@@ -304,7 +304,7 @@ selection procedure and the full limitation list are in
 | [`doc/DEVELOPMENT.md`](doc/DEVELOPMENT.md) | Code layout, the OpenFOAM 14 API notes the implementation depends on, and how to add a backend |
 | [`doc/REFERENCES.md`](doc/REFERENCES.md) | Literature and software references |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Build, test and pull-request conventions |
-| [`tutorials/`](tutorials/) | Five self-contained cases: `cavity` (laminar, pressure pinning), `stripChannel` (2-D interrupted-fin channel, the primary regression case), `finnedDuct` (3-D duct with a fin and symmetry planes), `stripChannelRAS` (the RANS demonstration), `heatedDuct` (heat transfer, and the Nu = 7.54 physics gate) |
+| [`tutorials/`](tutorials/) | Eight self-contained cases: `cavity` (laminar, pressure pinning), `stripChannel` (2-D interrupted-fin channel, the primary regression case), `finnedDuct` (3-D duct with a fin and symmetry planes), `stripChannelRAS` (the RANS demonstration), `heatedDuct` (heat transfer, and the Nu = 7.54 physics gate), `porousBlockage` (`fvModels`/`fvConstraints`), `functionObjects` (runtime function objects and residuals), `cyclicConjugate` (cyclic patches in the conjugate temperature system) |
 | [`tools/`](tools/) | `compare_fields.py`, a cell-by-cell field comparison for structured 2-D meshes, `heated_duct_nusselt.py`, the Nusselt-number post-processor for `heatedDuct`, and a small independent Python finite-volume implementation of the same algorithm used as a cross-check |
 
 ## If it stalls or diverges
@@ -334,7 +334,10 @@ coupledSimpleFoam/
 |   |-- stripChannel/            2-D interrupted-fin channel, laminar
 |   |-- finnedDuct/              3-D duct with a fin, symmetry planes
 |   |-- stripChannelRAS/         2-D interrupted-fin channel, kOmegaSST
-|   `-- heatedDuct/              3-D duct with isothermal walls, energy on
+|   |-- porousBlockage/          2-D channel with a porous block and limitMag
+|   |-- functionObjects/         runtime function objects and residuals
+|   |-- heatedDuct/              2-D channel with isothermal walls, energy on
+|   `-- cyclicConjugate/         cyclic conjugate heat transfer
 |-- tools/
 |   |-- compare_fields.py        field-by-field comparison of two solutions
 |   |-- heated_duct_nusselt.py   Nusselt number from a heated-case result

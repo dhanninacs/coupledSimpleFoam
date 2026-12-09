@@ -1181,11 +1181,13 @@ should be assumed untested.
   in the continuity row and the reconstructed flux, and have been exercised on
   the 3-D cases; their momentum-row treatment uses the same generic transform
   path as a wedge and has not been verified systematically.
-- **Cyclic patches are untested.** They are handled by the same code path as
-  processor patches - `syncTools::swapBoundaryCellList` returns the far-side
-  value for both - so support follows structurally, but no case in this
-  repository exercises a cyclic patch, and the parallel-consistency evidence of
-  section 4 is entirely on processor patches.
+- **Cyclic patches** are exercised by `tutorials/cyclicConjugate`: a conformal
+  cyclic pair on the fluid side of a conjugate case, in both the p-U system and
+  the combined fluid/solid temperature system. Its `conjugate cyclic check`
+  reports `max |T - T_nbr| = 5.7e-14` K and the `cyclic flux check` reports
+  round-off. Rotational or otherwise transformed cyclic patches, `cyclicAMI`,
+  and cyclic patches in a solid region remain untested; the
+  parallel-consistency evidence of section 4 is entirely on processor patches.
 - **Non-conformal and stitched (`nonConformalCoupled`) patches are not
   handled.**
 - **Mesh coverage is structured hexahedral plus one unstructured
