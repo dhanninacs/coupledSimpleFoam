@@ -560,6 +560,7 @@ backend**; only the active backend reads them.
 | `pseudoTransient` | `Switch` | `no` | Enable pseudo-transient continuation: adds `V/dtau` to the three momentum diagonals (and hence to `aP`, and hence to `D_f`). A relaxation device, not a time-accurate scheme. See section 4.3. |
 | `pseudoCo` | `scalar` | `200` | Target pseudo-Courant number setting the local step `dtau = pseudoCo*h/max(mag(U), 0.05*Uref)` with `h = cbrt(V)`. Lower is more damping. Has no effect unless `pseudoTransient` is on. |
 | `pseudoUref` | `scalar` | `0` | Reference velocity for the `0.05*Uref` floor. `0` means auto: the global maximum of `mag(U)` over internal cells and all boundary faces, recomputed each outer iteration. Set it explicitly when the starting field is zero everywhere except a small inlet, so that the floor is meaningful from the first iteration. |
+| `transient` | `Switch` | `no` | First-order implicit-Euler transient p-U: `V/dt` on the momentum diagonals and `U_old` on the right-hand side, one coupled solve per time step, driven by the `controlDict` time loop. Laminar only; `solveEnergy` and RAS stop the run at start-up. `pseudoTransient`/`pseudoCo` are ignored when it is on. See section 4.9. |
 | `tolerance` | `scalar` | Eigen `1e-10`, PETSc `1e-30` | Absolute linear-solver tolerance. Eigen: the `BiCGSTAB` iterative tolerance (unused by `SparseLU`, which is direct). PETSc: the `KSPSetTolerances` absolute tolerance, deliberately set unreachably tight so that `relTol` is what stops the inner solve. |
 | `maxLinearIter` | `label` | Eigen `2000`, PETSc `5000` | Inner iteration cap. Unused by `SparseLU`. For large RANS systems, capping this at ~500 and pairing it with a looser `relTol` is the measured recipe (section 4.4). |
 | `dropTolerance` | `scalar` | `1e-4` | Eigen `IncompleteLUT` drop tolerance. `BiCGSTAB` path only. (Was `1e-5`; with `fillFactor 5` the preconditioner builds about 10x faster and the outer loop converges in the same number of iterations.) |
@@ -1438,6 +1439,27 @@ max 21.16 against 21.13). Half of the remaining time per iteration is
 OpenFOAM's own serial work, the momentum operator (0.13 s) and the `kEpsilon`
 update (0.13 s), which `foamRun` pays as well; the GPU part (setup, upload,
 solve) is about 0.11 s.
+
+### 4.9 Transient p-U (first-order prototype)
+
+`COUPLED { transient yes; }` turns the steady Picard loop into a transient
+time loop. At each step the momentum diagonal gets `V/dt` (instead of the
+pseudo-time `V/dtau`) and the right-hand side `V/dt * U_old`; the same block
+system is solved once and the fields are advanced, with `runTime.write()`
+writing at the usual `writeControl` times. The case needs a transient
+`controlDict` (`deltaT`, `endTime`) and an Euler `ddtSchemes` entry; the
+solver itself always uses implicit Euler.
+
+Limitations of this first version:
+
+- **Laminar only.** `solveEnergy` or a RAS/LES `momentumTransport` stops the
+  run at start-up; the energy and turbulence equations have no transient term.
+- **No transient flux correction (`ddtCorr`).** The Rhie-Chow flux is the
+  steady one, so the start-up transient is first-order and differs from
+  `foamRun` PISO. On the 64 x 64 cavity at `dt = 0.01`, the |U| difference
+  against `foamRun` (Euler, one corrector) at `t = 1` is up to 4.6e-2; at
+  `t = 20` the centreline matches the steady solution to 1e-5, which is the
+  consistency check that matters for the formulation.
 
 ---
 

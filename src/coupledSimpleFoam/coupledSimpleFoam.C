@@ -70,7 +70,9 @@ Description
         RHS only; walls contribute nothing.
 
     4.  Optional pseudo-transient continuation (V/dtau on the diagonal,
-        V/dtau*U_old on the RHS), default off.
+        V/dtau*U_old on the RHS), default off. Optional first-order transient
+        p-U (COUPLED/transient, implicit Euler with V/dt on the diagonal), off
+        by default.
 
     5.  After the solve, phi is rebuilt with exactly the same expression and
         the same lagged gradient, so the discrete continuity rows are
@@ -197,6 +199,37 @@ int main(int argc, char *argv[])
     );
     const scalar pseudoCo =
         coupledDict.lookupOrDefault<scalar>("pseudoCo", 200.0);
+
+    // First-order transient (implicit Euler) p-U. Reuses the pseudo-transient
+    // diagonal with V/dt instead of the pseudo-time step; one coupled solve per
+    // time step, so U at assembly is U_old.
+    const Switch transient
+    (
+        coupledDict.lookupOrDefault<Switch>("transient", Switch(false))
+    );
+    if (transient)
+    {
+        if (solveEnergy)
+        {
+            FatalErrorInFunction
+                << "transient p-U with solveEnergy is not implemented yet"
+                << exit(FatalError);
+        }
+        const IOdictionary mt
+        (
+            IOobject
+            (
+                "momentumTransport", runTime.constant(), mesh,
+                IOobject::MUST_READ, IOobject::NO_WRITE, false
+            )
+        );
+        if (word(mt.lookup("simulationType")) != "laminar")
+        {
+            FatalErrorInFunction
+                << "transient p-U is implemented for laminar flow only"
+                << exit(FatalError);
+        }
+    }
 
 
     // Scale factor on the Rhie-Chow D_f = V/aP.  1 is the natural coupled
@@ -718,8 +751,19 @@ int main(int argc, char *argv[])
 
     runTime.functionObjects().start();
 
-    while (iter < nOuterIterations)
+    while (true)
     {
+        if (transient)
+        {
+            if (!runTime.run())
+            {
+                break;
+            }
+        }
+        else if (iter >= nOuterIterations)
+        {
+            break;
+        }
         iter++;
         sectionTimer("energy+rest");
         if (timing && !timerLine.empty())
@@ -829,7 +873,16 @@ int main(int argc, char *argv[])
 
         // ------------------------------- pseudo-transient continuation
         scalarField dtauDiag(mesh.nCells(), 0.0);
-        if (pseudoTransient)
+        if (transient)
+        {
+            const scalar dt = runTime.deltaTValue();
+            forAll(dtauDiag, celli)
+            {
+                dtauDiag[celli] = mesh.V()[celli]/dt;
+                aP[celli] += vector(1, 1, 1)*dtauDiag[celli];
+            }
+        }
+        else if (pseudoTransient)
         {
             scalar Uref = coupledDict.lookupOrDefault<scalar>("pseudoUref", 0);
 
@@ -944,7 +997,7 @@ int main(int argc, char *argv[])
                         sys.set(k++, r0 + c, r0 + c, diag[celli] + dtp[celli]);
                         rhs[r0 + c - rs] += Usrc[celli][c];
 
-                        if (pseudoTransient)
+                        if (transient || pseudoTransient)
                         {
                             rhs[r0 + c - rs] += dtp[celli]*U[celli][c];
                         }
@@ -1238,7 +1291,7 @@ int main(int argc, char *argv[])
             }
         }
 
-        if (converged)
+        if (!transient && converged)
         {
             recordCoupledResiduals(res0, res0, 0, true);
 
@@ -1749,7 +1802,7 @@ int main(int argc, char *argv[])
             }
         }
 
-        if (iter == nOuterIterations)
+        if (!transient && iter == nOuterIterations)
         {
             runTime.writeNow();
         }
@@ -1765,7 +1818,7 @@ int main(int argc, char *argv[])
             << nl << endl;
     }
 
-    if (!converged)
+    if (!transient && !converged)
     {
         Info<< nl << "COUPLED did NOT converge within " << nOuterIterations
             << " outer iterations" << nl << endl;
