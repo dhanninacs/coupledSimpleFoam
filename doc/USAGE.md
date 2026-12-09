@@ -1455,11 +1455,32 @@ Limitations of this first version:
 - **Laminar only.** `solveEnergy` or a RAS/LES `momentumTransport` stops the
   run at start-up; the energy and turbulence equations have no transient term.
 - **No transient flux correction (`ddtCorr`).** The Rhie-Chow flux is the
-  steady one, so the start-up transient is first-order and differs from
-  `foamRun` PISO. On the 64 x 64 cavity at `dt = 0.01`, the |U| difference
-  against `foamRun` (Euler, one corrector) at `t = 1` is up to 4.6e-2; at
-  `t = 20` the centreline matches the steady solution to 1e-5, which is the
-  consistency check that matters for the formulation.
+  steady one. On the 64 x 64 cavity this costs nothing measurable: adding
+  OpenFOAM's `ddtCorr` term changed the `t = 1` field by less than 1e-5.
+
+Measured on the 64 x 64 cavity (Re 100, Euler, from rest; max |dU| over all
+cells):
+
+| Comparison | max \|dU\| |
+|---|---|
+| `t = 1`, `dt = 0.01`, against `foamRun` PISO at the same `dt` (2 correctors) | 1.1e-2 |
+| `t = 1` against `foamRun` PISO at `dt = 0.0005` (converged reference): `dt` = 0.01 / 0.005 / 0.0025 | 2.1e-2 / 1.1e-2 / 7.6e-3 |
+| `t = 1`, that reference against PISO itself at `dt = 0.01` | 3.2e-2 |
+| `t = 20` against the steady solution, vertical centreline | 1.0e-5 |
+| `div(phi)`, every step to `t = 20` | <= 1.7e-15 |
+
+Creeping flow (lid 0.01 m/s, Re 1) matches an independent staggered-grid
+(MAC) Stokes solver to 0.2% in kinetic energy at `t = 0.1` and `0.2`, on 64 and
+128 cells a side.
+
+**Building the `foamRun` reference:** start from the tutorial but **remove
+`relaxationFactors`** and use `PIMPLE { nOuterCorrectors 1; nCorrectors 2; }`.
+With one outer corrector `foamRun` still applies the steady tutorial's
+`U 0.7` / `p 0.3` relaxation. That slows the start-up by about 1/0.7 at every
+`dt` and mesh, so the reference is about 7e-2 off at `t = 1` and 18% low in
+creeping-flow kinetic energy. An earlier version of this section quoted
+4.6e-2 against such a reference. Without relaxation, one PISO corrector
+diverges at `dt = 0.01` (Courant number 0.6), hence the two.
 
 ---
 
