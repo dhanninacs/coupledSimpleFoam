@@ -1,0 +1,214 @@
+#!/bin/sh
+#------------------------------------------------------------------------------
+# coupledSimpleFoam tutorial `functionObjects` - runtime function objects.
+#
+# This file is part of coupledSimpleFoam and is distributed under the GNU
+# General Public License version 3; see the LICENSE file at the root of this
+# repository.
+#
+# Usage
+#     ./Allrun
+#
+# Three fast serial runs on a 2-D RANS channel (480 cells, kEpsilon):
+#   1. converged run exercising residuals (p, U, k, epsilon), volFieldValue,
+#      sets, yPlus and age;
+#   2. iteration-capped run (nOuterIterations 5) verifying writeControl
+#      writeTime function objects still run on the final writeNow() step
+#      without duplicating the final residuals row;
+#   3. -noFunctionObjects run verifying function objects are suppressed.
+#------------------------------------------------------------------------------
+cd "${0%/*}" || exit 1
+
+if [ -z "$WM_PROJECT_DIR" ]
+then
+    echo "$0: the OpenFOAM environment is not set." 1>&2
+    echo "    Source the installation's etc/bashrc first, for example" 1>&2
+    echo "        . /opt/openfoam14/etc/bashrc" 1>&2
+    exit 1
+fi
+
+if ! command -v coupledSimpleFoam > /dev/null 2>&1
+then
+    echo "$0: coupledSimpleFoam is not on PATH." 1>&2
+    echo "    Build it with the repository's ./Allwmake first." 1>&2
+    exit 1
+fi
+
+runApp()
+{
+    _app=$1
+    shift
+    echo "Running $_app on $PWD"
+    if ! "$_app" "$@" > "log.$_app" 2>&1
+    then
+        echo "$0: $_app FAILED; last 20 lines of log.$_app:" 1>&2
+        tail -20 "log.$_app" 1>&2
+        exit 1
+    fi
+}
+
+fail=0
+
+assert_file()
+{
+    if [ -s "$1" ]
+    then
+        echo "  PASS  $2 ($1)"
+    else
+        echo "  FAIL  $2 (missing or empty: $1)"
+        fail=1
+    fi
+}
+
+check_residuals()
+{
+    _file=$1
+    _expectRows=$2
+    _requireAllNumeric=$3
+
+    if [ ! -s "$_file" ]
+    then
+        echo "  FAIL  residuals.dat missing: $_file"
+        fail=1
+        return
+    fi
+
+    if awk -v nExp="$_expectRows" -v allNum="$_requireAllNumeric" '
+        /^#/ { next }
+        NF == 0 { next }
+        {
+            t = $1
+            if (seen[t]++) { dup = 1 }
+            if (t == 0) { next }
+            rows++
+            # Columns: Time p Ux Uy [Uz] k epsilon
+            if ($2 == "N/A" || $3 == "N/A" || $4 == "N/A") { badUP = 1 }
+            if (allNum == 1 || rows < nExp) {
+                for (i = 2; i <= NF; i++) {
+                    if ($i == "N/A") { badAny = 1 }
+                }
+            }
+        }
+        END {
+            if (rows != nExp) {
+                printf("solved row count %d != expected %d\n", rows, nExp) > "/dev/stderr"
+                exit 1
+            }
+            if (dup) {
+                printf("duplicate time row found\n") > "/dev/stderr"
+                exit 1
+            }
+            if (badUP) {
+                printf("N/A in coupled p or U column\n") > "/dev/stderr"
+                exit 1
+            }
+            if (badAny) {
+                printf("N/A in solved iteration row\n") > "/dev/stderr"
+                exit 1
+            }
+        }' "$_file"
+    then
+        echo "  PASS  residuals.dat ($_expectRows unique rows, numeric p/U/k/epsilon)"
+    else
+        echo "  FAIL  residuals.dat check failed on $_file"
+        fail=1
+    fi
+}
+
+#------------------------------------------------------------------------------
+# Mesh, shared by all three runs
+#------------------------------------------------------------------------------
+rm -rf 0 capped noFO postProcessing
+foamListTimes -rm > /dev/null 2>&1 || true
+
+runApp blockMesh
+cp -r 0.orig 0
+
+# Sub-case 2: iteration-capped run (non-converged)
+mkdir capped
+cp -r 0.orig capped/0
+cp -r constant system capped/
+sed 's/nOuterIterations[[:space:]]*200;/nOuterIterations    5;/' \
+    system/fvSolution > capped/system/fvSolution
+
+# Sub-case 3: -noFunctionObjects
+mkdir noFO
+cp -r 0.orig noFO/0
+cp -r constant system noFO/
+
+#------------------------------------------------------------------------------
+# Solve
+#------------------------------------------------------------------------------
+runApp coupledSimpleFoam
+(cd capped && runApp coupledSimpleFoam) || exit 1
+(cd noFO && runApp coupledSimpleFoam -noFunctionObjects) || exit 1
+
+#------------------------------------------------------------------------------
+# Report and verify
+#------------------------------------------------------------------------------
+echo
+echo "===================================================================="
+echo "functionObjects - 2-D RANS channel (kEpsilon), runtime post-processing"
+echo "--------------------------------------------------------------------"
+echo "1. Converged run"
+
+log=log.coupledSimpleFoam
+if grep -q "COUPLED solution converged" "$log"
+then
+    iters=$(sed -n 's/.*COUPLED solution converged in \([0-9][0-9]*\) iterations.*/\1/p' "$log")
+    echo "  PASS  converged in $iters outer iterations"
+else
+    echo "  FAIL  solver did not converge; see $log"
+    fail=1
+    iters=0
+fi
+
+latest=$(foamListTimes -latestTime 2>/dev/null | tail -1)
+check_residuals "postProcessing/residuals/0/residuals.dat" "$iters" 0
+assert_file "postProcessing/fieldMaxMagU/0/volFieldValue.dat" "volFieldValue (maxMag U)"
+assert_file "postProcessing/yPlus/0/yPlus.dat" "yPlus summary"
+assert_file "$latest/yPlus" "yPlus volume field"
+assert_file "$latest/age" "age volume field"
+
+setFiles=$(find "postProcessing/centerline/$latest" -type f 2>/dev/null | head -1)
+assert_file "$setFiles" "sets line sample"
+
+echo "--------------------------------------------------------------------"
+echo "2. Iteration-capped run (nOuterIterations = 5, writeInterval = 1000)"
+
+if grep -q "COUPLED did NOT converge within 5 outer iterations" capped/log.coupledSimpleFoam
+then
+    echo "  PASS  stopped at cap (5 outer iterations)"
+else
+    echo "  FAIL  unexpected cap log; see capped/log.coupledSimpleFoam"
+    fail=1
+fi
+
+check_residuals "capped/postProcessing/residuals/0/residuals.dat" 5 1
+assert_file "capped/postProcessing/yPlus/0/yPlus.dat" "capped yPlus summary"
+assert_file "capped/5/yPlus" "capped yPlus volume field at final time 5"
+assert_file "capped/5/age" "capped age volume field at final time 5"
+capSetFiles=$(find "capped/postProcessing/centerline/5" -type f 2>/dev/null | head -1)
+assert_file "$capSetFiles" "capped sets line sample at final time 5"
+
+echo "--------------------------------------------------------------------"
+echo "3. -noFunctionObjects run"
+
+noFoLatest=$(cd noFO && foamListTimes -latestTime 2>/dev/null | tail -1)
+if [ ! -d noFO/postProcessing ] && [ ! -f "noFO/$noFoLatest/yPlus" ] && [ ! -f "noFO/$noFoLatest/age" ]
+then
+    echo "  PASS  -noFunctionObjects suppressed postProcessing, yPlus and age"
+else
+    echo "  FAIL  -noFunctionObjects still wrote function-object output"
+    fail=1
+fi
+
+echo "===================================================================="
+
+if [ $fail -ne 0 ]
+then
+    echo "$0: one or more checks FAILED" 1>&2
+    exit 1
+fi
+
+#------------------------------------------------------------------------------

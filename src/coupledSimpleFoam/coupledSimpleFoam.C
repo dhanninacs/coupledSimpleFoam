@@ -126,6 +126,7 @@ Description
 #include "viscosityModel.H"
 #include "incompressibleMomentumTransportModel.H"
 #include "convergenceControl.H"
+#include "Residuals.H"
 #include "fvModels.H"
 #include "fvConstraints.H"
 #include "dlLibraryTable.H"
@@ -560,6 +561,48 @@ int main(int argc, char *argv[])
         }
     };
 
+    // Register coupled p-U residuals in OpenFOAM's per-time-step
+    // Residuals<Type> store so function objects such as `residuals` see them
+    // alongside the segregated turbulence and energy equations.
+    auto recordCoupledResiduals = [&]
+    (
+        const FixedList<scalar, 4>& r0,
+        const FixedList<scalar, 4>& r1,
+        const label nIter,
+        const bool isConverged
+    )
+    {
+        Residuals<vector>::append
+        (
+            mesh,
+            SolverPerformance<vector>
+            (
+                lsolver->name(),
+                U.name(),
+                vector(r0[0], r0[1], r0[2]),
+                vector(r1[0], r1[1], r1[2]),
+                Vector<label>(nIter, nIter, nIter),
+                isConverged,
+                false
+            )
+        );
+
+        Residuals<scalar>::append
+        (
+            mesh,
+            SolverPerformance<scalar>
+            (
+                lsolver->name(),
+                p.name(),
+                r0[3],
+                r1[3],
+                nIter,
+                isConverged,
+                false
+            )
+        );
+    };
+
     const word cmptName[4] = {"Ux", "Uy", "Uz", "p"};
 
     Info<< "\nStarting coupled iteration loop\n" << endl;
@@ -672,6 +715,8 @@ int main(int argc, char *argv[])
         }
         timerLast = now;
     };
+
+    runTime.functionObjects().start();
 
     while (iter < nOuterIterations)
     {
@@ -1195,6 +1240,8 @@ int main(int argc, char *argv[])
 
         if (converged)
         {
+            recordCoupledResiduals(res0, res0, 0, true);
+
             for (label c = 0; c < blockSize; c++)
             {
                 Info<< lsolver->name() << ":  Solving for " << cmptName[c]
@@ -1207,6 +1254,7 @@ int main(int argc, char *argv[])
                 << " iterations" << nl << endl;
 
             runTime.writeNow();
+            runTime.functionObjects().execute();
 
             Info<< "ExecutionTime = " << runTime.elapsedCpuTime() << " s"
                 << "  ClockTime = " << runTime.elapsedClockTime() << " s"
@@ -1285,6 +1333,7 @@ int main(int argc, char *argv[])
 
         FixedList<scalar, 4> res1(0.0);
         blockResiduals(xNew, res1);
+        recordCoupledResiduals(res0, res1, nLinIter, false);
 
         for (label c = 0; c < blockSize; c++)
         {
@@ -1700,7 +1749,16 @@ int main(int argc, char *argv[])
             }
         }
 
-        runTime.write();
+        if (iter == nOuterIterations)
+        {
+            runTime.writeNow();
+        }
+        else
+        {
+            runTime.write();
+        }
+
+        runTime.functionObjects().execute();
 
         Info<< "ExecutionTime = " << runTime.elapsedCpuTime() << " s"
             << "  ClockTime = " << runTime.elapsedClockTime() << " s"
@@ -1711,8 +1769,13 @@ int main(int argc, char *argv[])
     {
         Info<< nl << "COUPLED did NOT converge within " << nOuterIterations
             << " outer iterations" << nl << endl;
-        runTime.writeNow();
+        if (iter == 0)
+        {
+            runTime.writeNow();
+        }
     }
+
+    runTime.functionObjects().end();
 
     // Cyclic flux check: the face fluxes on the two sides of each cyclic pair
     // must be equal and opposite, or mass (and, in a conjugate case, the heat
