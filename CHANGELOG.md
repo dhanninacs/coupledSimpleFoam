@@ -8,6 +8,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `solver AmgX;` (`libamgxSolvers`) runs under `-parallel` and with cyclic
+  patches (FoamWin issue #3). Processor, processorCyclic and cyclic faces become
+  off-diagonal entries of one global matrix; the master rank gathers the rows
+  through OpenFOAM's Pstream, solves on its GPU and scatters the solution, so no
+  MPI build of AmgX is needed and all ranks share one GPU. On the same
+  decomposition the answer matches GAMG to 1e-12, through mesh refinement too.
+  cyclicAMI, non-conformal and rotational vector couplings are refused by name.
+- `amgxSolver PBICGSTAB|PCG` and `amgxSmoother JACOBI` (L1-Jacobi) for
+  `solver AmgX;`; PCG with JACOBI was about 4x faster per pressure solve than the
+  default on an RTX 4000 Ada. `amgxTiming yes` prints the time per solve phase.
 - `fvModels` and `fvConstraints` (FoamWin issue #6). Momentum sources such as
   `porosityForce` and `semiImplicitSource` are assembled into the coupled
   momentum rows, matrix constraints are applied to the momentum matrix, and

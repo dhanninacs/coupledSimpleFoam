@@ -91,13 +91,50 @@ pcorr  { solver AmgX; tolerance 1e-2; relTol 0; }   // with a topology changer
   rebuilds the field's pattern and GPU handles. A 3D lid-driven cavity
   refined and unrefined five times solved its pressure and `pcorr` on AmgX
   throughout, through the same mesh changes as the GAMG run.
-- Serial only, and no cyclic or processor interfaces (stopped with an error).
+- **Parallel runs and cyclic patches.** Under `-parallel` every rank keeps its
+  own rows with the columns in global cell numbering; processor, processorCyclic
+  and cyclic faces are ordinary off-diagonal entries. The master rank gathers the
+  rows, solves the whole system on its GPU and scatters the solution, so all
+  ranks share one GPU and the assembly and momentum work is split over the cores.
+  No MPI build of AmgX is needed: the gather uses OpenFOAM's own Pstream, so it
+  runs with any MPI OpenFOAM runs with (MS-MPI on FoamWin).
+  - On the same decomposition the answer is GAMG's: a 262k-cell laminar 3D cavity
+    on 3 (scotch) and 4 ranks, the `channel395` mesh (cyclic in x and z, split by
+    scotch and by planes, with processorCyclic patches) and a refining cavity
+    through three mesh changes all match `GAMG` to 1e-12 at tight tolerances.
+  - The gather and scatter cost about 2.5 ms per solve at 262k cells, 13 ms at
+    885k on 8 ranks; the AmgX setup and solve are the rest.
+  - cyclicAMI and non-conformal couplings, and rotational cyclics for a vector
+    component, are refused by name.
 - **Use it on large meshes.** Every GPU solve carries a fixed latency of many
   small kernel launches and synchronisations. On the Re 100 cylinder tutorial
   (5,388 cells), AmgX pressure gives the same drag as PCG (Cd to 1e-4 before
   shedding starts) but runs about 9x slower than PCG on one core. On a mesh that
   small the GPU has nothing to hide its latency behind; it pays off at hundreds of
   thousands of cells and up, as for the coupled solver.
+- **Pressure on GPUs with slow FP64.** For the symmetric pressure equation
+  `amgxSolver PCG; amgxSmoother JACOBI;` (L1-Jacobi) was the fastest recipe on an
+  RTX 4000 Ada, whose FP64 rate is 1/64 of FP32: on a 262k-cell transient cavity
+  the AmgX solve took 40 ms against 155 ms for the default PBiCGStab with
+  multicolour GS, with about twice the iterations. `amgxSolver` is `PBICGSTAB`
+  (default) or `PCG`; `PCG` needs a symmetric matrix.
+- **Where the time goes.** `amgxTiming yes;` in a field's entry prints, every 20
+  solves, the milliseconds per solve spent gathering, uploading, in setup, in the
+  solve, scattering and in the host residual check.
+- **Measured against GAMG (RTX 4000 Ada, transient laminar 3D cavity, PISO 2
+  correctors, p relTol 0.05):**
+
+  | Cells | Run | s per step |
+  |---|---|---|
+  | 262k | GAMG, 1 rank / 4 ranks | 0.41 / 0.15 |
+  | 262k | AmgX default, 1 rank / 4 ranks | 0.67 / 0.47 |
+  | 885k | GAMG, 1 rank / 8 ranks | 1.17 / 0.42 |
+  | 885k | AmgX PCG + JACOBI, 1 rank / 8 ranks | 1.25 / 0.77 |
+
+  Running in parallel removes the serial floor of the rest of the step, but on
+  this card the GPU pressure solve (about 230 ms at 885k cells) is still slower
+  than GAMG on 8 cores. A GPU with full-rate FP64, or a larger mesh, changes that
+  balance; measure on yours with `amgxTiming`.
 
 ## Smoother, configuration and robustness
 

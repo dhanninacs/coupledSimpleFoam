@@ -95,8 +95,14 @@ std::string Foam::amgxCommon::smootherConfig(const word& smoother)
             "amg:smoother(sm)=MULTICOLOR_GS, sm:relaxation_factor=0.9, "
             "amg:presweeps=2, amg:postsweeps=2";
     }
+    if (smoother == "JACOBI")
+    {
+        return
+            "amg:smoother(sm)=JACOBI_L1, "
+            "amg:presweeps=2, amg:postsweeps=2";
+    }
     FatalErrorInFunction
-        << "amgxSmoother " << smoother << " is not one of DILU, GS"
+        << "amgxSmoother " << smoother << " is not one of DILU, GS, JACOBI"
         << exit(FatalError);
     return std::string();
 }

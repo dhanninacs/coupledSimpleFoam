@@ -26,8 +26,13 @@ Description
     The matrix pattern and the AmgX handles are cached per field, so later
     solves only replace coefficients and rebuild the AMG hierarchy.
 
-    Serial only: a matrix with coupled (processor or cyclic) interfaces is a
-    fatal error.
+    Parallel runs (-parallel) and cyclic patches: processor and cyclic
+    interfaces become ordinary off-diagonal entries of one global matrix.
+    The master rank gathers every rank's rows, solves the whole system on
+    its GPU and scatters the solution, so all ranks share one GPU and the
+    answer does not depend on the decomposition.  Other coupled interfaces
+    (cyclicAMI, non-conformal) and rotational cyclics for vector components
+    are refused by name.
 
 \*---------------------------------------------------------------------------*/
 
