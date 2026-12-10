@@ -18,6 +18,14 @@ All notable changes to this project are documented here. The format follows
 - `amgxSolver PBICGSTAB|PCG` and `amgxSmoother JACOBI` (L1-Jacobi) for
   `solver AmgX;`; PCG with JACOBI was about 4x faster per pressure solve than the
   default on an RTX 4000 Ada. `amgxTiming yes` prints the time per solve phase.
+
+### Changed
+
+- `solver AmgX;` picks its default recipe from the matrix (issue #11): PCG with
+  L1-Jacobi for a symmetric matrix (pressure, `pcorr`), PBiCGStab with
+  multicolour GS otherwise, and the log names the recipe once per field.
+  `amgxSolver PBICGSTAB; amgxSmoother GS;` restores the earlier default for a
+  symmetric matrix. The coupled and conjugate solvers are unchanged.
 - `fvModels` and `fvConstraints` (FoamWin issue #6). Momentum sources such as
   `porosityForce` and `semiImplicitSource` are assembled into the coupled
   momentum rows, matrix constraints are applied to the momentum matrix, and

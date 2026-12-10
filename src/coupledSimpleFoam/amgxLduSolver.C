@@ -20,6 +20,7 @@
 #include "objectRegistry.H"
 #include "Time.H"
 #include "globalIndex.H"
+#include "HashSet.H"
 #include "PstreamReduceOps.H"
 #include "processorLduInterfaceField.H"
 #include "cyclicLduInterfaceField.H"
@@ -587,21 +588,36 @@ Foam::solverPerformance Foam::amgxLduSolver::solve
         return solverPerf;
     }
 
+    // The default recipe follows the matrix: PCG + L1-Jacobi for a symmetric
+    // matrix (pressure), PBICGSTAB + multicolour GS otherwise.  PCG + JACOBI
+    // was 3-4x faster per pressure solve on an FP64-weak card for the same
+    // answer.  Symmetry is reduced so every rank picks the same recipe.
+    const bool symmetric =
+        returnReduce(matrix_.symmetric(), andOp<bool>(), Pstream::msgType(), matrix().mesh().comm());
+    const word solverName
+    (
+        controlDict_.lookupOrDefault<word>("amgxSolver", symmetric ? "PCG" : "PBICGSTAB")
+    );
+    const word smootherName
+    (
+        controlDict_.lookupOrDefault<word>("amgxSmoother", symmetric ? "JACOBI" : "GS")
+    );
+    const bool userConfig = controlDict_.found("amgxConfig");
     const std::string config
     (
-        controlDict_.lookupOrDefault<string>
-        (
-            "amgxConfig",
-            string
-            (
-                defaultConfig
-                (
-                    controlDict_.lookupOrDefault<word>("amgxSolver", "PBICGSTAB"),
-                    controlDict_.lookupOrDefault<word>("amgxSmoother", "GS")
-                )
-            )
-        )
+        userConfig
+      ? std::string(controlDict_.lookup<string>("amgxConfig"))
+      : defaultConfig(solverName, smootherName)
     );
+    {
+        static HashSet<word> reported;
+        if (reported.insert(fieldName_))
+        {
+            Info<< "AmgX: " << fieldName_ << " solved with "
+                << (userConfig ? word("amgxConfig") : word(solverName + " + " + smootherName))
+                << (symmetric ? " (symmetric matrix)" : " (asymmetric matrix)") << endl;
+        }
+    }
     if (controlDict_.lookupOrDefault<word>("amgxPrecision", "double") == "mixed")
     {
         FatalErrorInFunction

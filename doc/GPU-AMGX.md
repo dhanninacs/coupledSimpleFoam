@@ -112,12 +112,16 @@ pcorr  { solver AmgX; tolerance 1e-2; relTol 0; }   // with a topology changer
   shedding starts) but runs about 9x slower than PCG on one core. On a mesh that
   small the GPU has nothing to hide its latency behind; it pays off at hundreds of
   thousands of cells and up, as for the coupled solver.
-- **Pressure on GPUs with slow FP64.** For the symmetric pressure equation
-  `amgxSolver PCG; amgxSmoother JACOBI;` (L1-Jacobi) was the fastest recipe on an
-  RTX 4000 Ada, whose FP64 rate is 1/64 of FP32: on a 262k-cell transient cavity
-  the AmgX solve took 40 ms against 155 ms for the default PBiCGStab with
-  multicolour GS, with about twice the iterations. `amgxSolver` is `PBICGSTAB`
-  (default) or `PCG`; `PCG` needs a symmetric matrix.
+- **The recipe follows the matrix.** A symmetric matrix (pressure, `pcorr`) is
+  solved with PCG and L1-Jacobi smoothing, an asymmetric one (U, k, T, ...) with
+  PBiCGStab and multicolour Gauss-Seidel. The log names the recipe once per field,
+  for example `AmgX: p solved with PCG + JACOBI (symmetric matrix)`.
+  `amgxSolver PBICGSTAB|PCG` and `amgxSmoother GS|DILU|JACOBI` override either
+  part; `PCG` needs a symmetric matrix. On an RTX 4000 Ada, whose FP64 rate is
+  1/64 of FP32, PCG + JACOBI took 40 ms per pressure solve on a 262k-cell transient
+  cavity against 155 ms for PBiCGStab + GS, with about twice the iterations and the
+  same answer. Before 2026-12-10 every matrix defaulted to PBiCGStab + GS; set
+  `amgxSolver PBICGSTAB; amgxSmoother GS;` for the old behaviour.
 - **Where the time goes.** `amgxTiming yes;` in a field's entry prints, every 20
   solves, the milliseconds per solve spent gathering, uploading, in setup, in the
   solve, scattering and in the host residual check.
@@ -138,7 +142,8 @@ pcorr  { solver AmgX; tolerance 1e-2; relTol 0; }   // with a topology changer
 
 ## Smoother, configuration and robustness
 
-- `amgxSmoother GS` (the default since 2026-11-28) is multicolour Gauss-Seidel, relaxation 0.9,
+- `amgxSmoother GS` (the default since 2026-11-28 for the coupled system, and for asymmetric
+  matrices under `solver AmgX;`) is multicolour Gauss-Seidel, relaxation 0.9,
   two pre- and post-sweeps. `amgxSmoother DILU` is the earlier multicolour DILU with one sweep.
   GS converged a stretched (aspect ratio ~10) micro-channel conjugate case on which DILU ran every
   linear solve to `maxLinearIter` and diverged (FoamWin #4). On the isotropic cases it costs 5-10 %:
