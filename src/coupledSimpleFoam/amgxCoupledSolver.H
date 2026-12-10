@@ -30,9 +30,17 @@ Class
 Description
     Serial GPU backend for the coupled p-U system on NVIDIA AmgX: the whole
     block-4 system is one 4x4 block-CSR matrix solved by a Krylov method
-    preconditioned with block AMG (aggregation, multicolour block DILU
+    preconditioned with block AMG (aggregation, multicolour block GS
     smoothing by default).  No field split, so no submatrix extraction and
     none of the host round trips that come with it on PETSc's device path.
+
+    Neither smoother is safe on every case: GS converges stretched meshes on
+    which DILU diverges (FoamWin #4), and DILU converges closed domains with a
+    pinned pressure on which GS stalls at maxLinearIter.  So unless the case
+    names amgxSmoother (or an amgxConfig), a solve that does not converge, or
+    returns a non-finite solution, is repeated from the same starting point
+    with the other smoother, which the rest of the run then uses
+    (amgxFallback no turns this off).
 
     Only compiled when the build found AmgX (-DHAVE_AMGX, see Make/options).
     Serial only: one rank, one GPU.
@@ -44,6 +52,9 @@ Description
                                        // precision matrix and preconditioner
             pcReuseInterval  8;        // rebuild the AMG hierarchy every N
             amgxReuse        none;     // between rebuilds: none | resetup
+            amgxSmoother     GS;       // GS (default) or DILU
+            amgxFallback     yes;      // default: yes unless amgxSmoother
+                                       // or amgxConfig is given
             amgxConfig       "...";    // optional: replaces the default
         }
 
@@ -96,6 +107,13 @@ class amgxCoupledSolver
         word reuse_;
         bool mixed_;
         bool verbose_;
+
+        //- The AMG smoother in use, and whether a failed solve may switch to
+        //  the other one (once, for the rest of the run)
+        word smoother_;
+        bool fallback_;
+        bool fellBack_;
+
         string config_;
 
         //- Opaque AmgX handles

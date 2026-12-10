@@ -155,6 +155,17 @@ pcorr  { solver AmgX; tolerance 1e-2; relTol 0; }   // with a topology changer
   diverged by the sixth outer iteration, while `amgxSmoother DILU` (32 outer iterations) or
   `pseudoTransient yes; pseudoCo 20;` with GS (31) converged to the Eigen `SparseLU` answer. A 185k-cell
   RANS wind case with a porous vegetation zone ran with GS and `pseudoTransient`.
+- A closed domain, where the pressure level is pinned at one cell, is the same: on a laminar 3D
+  lid-driven cavity GS stalled at `maxLinearIter` on some solves from 262k cells up and, run to run,
+  sometimes diverged (at 262k and 1M cells), while DILU took 8-34 iterations a solve; `pseudoTransient`
+  with GS did not help.
+- **So the coupled solve falls back.** Unless `COUPLED` names `amgxSmoother` or an `amgxConfig`, a
+  coupled solve that does not converge, or returns a non-finite solution, is repeated from the same
+  starting point with the other smoother (GS -> DILU, or DILU -> GS), and the rest of the run uses it;
+  the log says so once. On the 1M-cell cavity that run converged in 10 outer iterations (125 s) where
+  GS alone took 12 with solves of up to 500 iterations (170 s), or diverged. `amgxFallback no` turns it
+  off; naming `amgxSmoother` also does, as that is a deliberate choice. The conjugate and scalar
+  (`solver AmgX;`) solves do not fall back.
 - `amgxConfig "..."` replaces the whole built-in configuration (an AmgX config string, outer scope
   `main`), for the coupled system (in `COUPLED`) or a scalar equation (in its `solvers` entry):
 

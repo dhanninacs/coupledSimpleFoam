@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- `linearSolver AmgX` no longer diverges on closed domains with the default smoother. On a laminar
+  3D lid-driven cavity (pressure pinned at one cell) multicolour GS stalled at `maxLinearIter` from
+  262k cells up and sometimes diverged; DILU converged it, while DILU is the smoother that fails on
+  stretched meshes (FoamWin #4). A coupled solve that does not converge, or returns a non-finite
+  solution, is now repeated with the other smoother, which the rest of the run uses, unless the case
+  names `amgxSmoother` or `amgxConfig` (`amgxFallback no` turns it off). The 1M-cell cavity converged
+  in 10 outer iterations, 125 s, against 12 and 170 s with GS alone when that converged. The
+  `porousBlockage` and `stripChannel` tutorials with `linearSolver AmgX` failed with GS alone; they
+  now match their `SparseLU` references in the same iteration counts (32 and 188; 25).
+
 ### Added
 
 - `solver AmgX;` (`libamgxSolvers`) runs under `-parallel` and with cyclic

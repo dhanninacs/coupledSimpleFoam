@@ -68,6 +68,22 @@ namespace
         "amg:cycle=V, amg:max_levels=50, "
         "amg:coarse_solver=DENSE_LU_SOLVER, amg:dense_lu_num_rows=64, "
         "amg:min_coarse_rows=32, amg:print_grid_stats=0";
+
+    std::string coupledConfig(const Foam::word& smoother)
+    {
+        std::string c(defaultConfig);
+        c.replace(c.find("@SMOOTHER@"), 10, Foam::amgxCommon::smootherConfig(smoother));
+        return c;
+    }
+
+    bool allFinite(const Foam::scalarField& x)
+    {
+        for (const Foam::scalar v : x)
+        {
+            if (!std::isfinite(v)) return false;
+        }
+        return true;
+    }
 }
 
 
@@ -84,18 +100,19 @@ Foam::amgxCoupledSolver::amgxCoupledSolver(const dictionary& dict)
     reuse_(dict.lookupOrDefault<word>("amgxReuse", "resetup")),
     mixed_(dict.lookupOrDefault<word>("amgxPrecision", "double") == "mixed"),
     verbose_(dict.lookupOrDefault<bool>("amgxVerbose", false)),
+    smoother_(dict.lookupOrDefault<word>("amgxSmoother", "GS")),
+    fallback_
+    (
+        !dict.found("amgxConfig")
+     && dict.lookupOrDefault<bool>("amgxFallback", !dict.found("amgxSmoother"))
+     && (smoother_ == "GS" || smoother_ == "DILU")
+    ),
+    fellBack_(false),
     config_
     (
         dict.found("amgxConfig")
       ? dict.lookup<string>("amgxConfig")
-      : string
-            (
-                std::string(defaultConfig).replace
-                (
-                    std::string(defaultConfig).find("@SMOOTHER@"), 10,
-                    amgxCommon::smootherConfig(dict.lookupOrDefault<word>("amgxSmoother", "GS"))
-                )
-            )
+      : string(coupledConfig(smoother_))
     ),
     rsrc_(nullptr),
     cfg_(nullptr),
@@ -174,6 +191,14 @@ Foam::amgxCoupledSolver::amgxCoupledSolver(const dictionary& dict)
     Info<< "AmgX backend: " << (mixed_ ? "mixed (dDFI)" : "double (dDDI)")
         << " precision, preconditioner rebuilt every " << pcReuseInterval_
         << " solve(s), reuse " << reuse_;
+    if (!dict.found("amgxConfig"))
+    {
+        Info<< ", smoother " << smoother_;
+        if (fallback_)
+        {
+            Info<< " (" << (smoother_ == "DILU" ? "GS" : "DILU") << " if a solve fails)";
+        }
+    }
     if (relTolReduction_ > 0)
     {
         Info<< ", relTolReduction " << relTolReduction_ << " (floor relTol "
@@ -478,17 +503,45 @@ Foam::label Foam::amgxCoupledSolver::solve
     AMGX_solver_get_status(slv, &status);
     int its = 0;
     AMGX_solver_get_iterations_number(slv, &its);
+
+    // Into a scratch field, so a failed solve can be repeated from x
+    scalarField xNew(x.size());
+    check(AMGX_vector_download(s, xNew.data()), "vector_download");
+
+    if ((status != AMGX_SOLVE_SUCCESS || !allFinite(xNew)) && fallback_ && !fellBack_)
+    {
+        const word other(smoother_ == "DILU" ? "GS" : "DILU");
+        WarningInFunction
+            << "AmgX solve with amgxSmoother " << smoother_ << " "
+            << (allFinite(xNew) ? "did not converge" : "diverged")
+            << " (status " << int(status) << ", " << its << " iterations);"
+            << " repeating it with amgxSmoother " << other << ", which the rest"
+            << " of the run uses. Set amgxSmoother in COUPLED to choose one"
+            << " and turn this off." << endl;
+        smoother_ = other;
+        fellBack_ = true;
+        config_ = coupledConfig(smoother_);
+        rebuildSolver();
+        slv = static_cast<AMGX_solver_handle>(solver_);
+        check(AMGX_vector_upload(s, n, bsi, x.cdata()), "vector_upload x");
+        check(AMGX_solver_solve(slv, b, s), "solver_solve");
+        AMGX_solver_get_status(slv, &status);
+        AMGX_solver_get_iterations_number(slv, &its);
+        check(AMGX_vector_download(s, xNew.data()), "vector_download");
+    }
+
     if (status != AMGX_SOLVE_SUCCESS)
     {
         WarningInFunction
             << "AmgX solve did not converge (status " << int(status)
             << ") after " << its << " iterations"
-            << (its >= maxIter_ ? " (maxLinearIter); on a stretched mesh try amgxSmoother GS" : "")
+            << (its >= maxIter_ ? " (maxLinearIter)" : "")
+            << (fellBack_ || !fallback_ ? "; try the other amgxSmoother (GS or DILU) or pseudoTransient" : "")
             << endl;
     }
 
-    check(AMGX_vector_download(s, x.data()), "vector_download");
-    amgxCommon::checkFinite(x.cdata(), x.size(), "the coupled p-U system");
+    amgxCommon::checkFinite(xNew.cdata(), xNew.size(), "the coupled p-U system");
+    x = xNew;
     const auto t4 = clock::now();
 
     auto sec = [](clock::time_point a, clock::time_point b)
