@@ -13,6 +13,7 @@
 #        ONLY        run only these kinds, e.g. "cavity duct"
 #        OMP_NUM_THREADS  threads per rank (default 1)
 #        SKIP_CONJUGATE   set to skip coupledSimpleFoam's (serial) conjugate run
+#        CONJ_SOLVER      its conjugateSolver (default PETSc; Eigen or AmgX)
 #
 # The coupled runs use the tuned PETSc configuration of doc/BENCHMARKS.md 9.2 (tools/gpu-bench
 # writes it) with `timing yes`. Each row records the wall time, outer iterations, whether
@@ -111,7 +112,7 @@ if want cht; then
   rm -rf "$base"; python3 "$W/cht_case.py" "$base" "$nh" >/dev/null
   ( cd "$base" && blockMesh > log.blockMesh 2>&1 && splitMeshRegions -cellZones "(fluid solid)" -noFields > log.split 2>&1 )
   n="$(cells "$base" fluid)+$(cells "$base" solid)"
-  python3 "$W/cht_to_coupled.py" "$base" "$base.cpl" PETSc Eigen 200 >/dev/null
+  python3 "$W/cht_to_coupled.py" "$base" "$base.cpl" PETSc "${CONJ_SOLVER:-PETSc}" 200 >/dev/null
   timing "$base.cpl/system/fluid/fvSolution"
   if [ -z "${SKIP_CONJUGATE:-}" ]; then
     run "$base.cpl" 1 coupledSimpleFoam -region fluid; row cht "$n" coupled-conjugate 1 "$base.cpl"

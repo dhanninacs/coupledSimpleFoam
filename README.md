@@ -85,8 +85,12 @@ Nu = 7.54.
   `amgxConfig` takes a whole AmgX configuration. See [`doc/GPU-AMGX.md`](doc/GPU-AMGX.md).
 - **Conjugate heat transfer.** `COUPLED/solidRegions` with `-region <fluid>`
   solves the temperature of the fluid and every solid region of a
-  `splitMeshRegions` case as one system (cyclic patches included), on the GPU
-  (`conjugateSolver AmgX`) or the CPU (`conjugateSolver Eigen`), serially.
+  `splitMeshRegions` case as one system (cyclic patches included), serially:
+  on the CPU with PETSc BiCGStab + hypre BoomerAMG (`conjugateSolver PETSc`, the
+  default when PETSc is built in; `-conj_` options in `petscOptions` override it),
+  with Eigen's BiCGStab + ILUT (`Eigen`, the default without PETSc), or on the GPU
+  (`AmgX`). PETSc is 13x faster than Eigen on the 590k-cell case in
+  [`doc/CPU-HPC.md`](doc/CPU-HPC.md).
 - **Linear-algebra backends.** Eigen `SparseLU` / `BiCGSTAB` for serial
   runs, PETSc `MATMPIAIJ` + `KSP` for MPI, AmgX for one NVIDIA GPU. The backend is a runtime keyword, not
   a build variant, and the parallel result reproduces the serial one to 1e-10 or

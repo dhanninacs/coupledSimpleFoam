@@ -122,6 +122,14 @@ class conjugateEnergy
     //- Opaque AmgX state (matrix, vectors) when the GPU solver is used
     void* amgx_;
 
+    //- PETSc was initialised by this object (conjugateSolver PETSc) and is
+    //  finalised by its destructor
+    bool petscInitHere_;
+#ifdef HAVE_PETSC
+    //- conjugateSolver PETSc: BiCGStab + BoomerAMG on one rank
+    label solvePetsc(scalar initialResidual, scalar normFactor);
+#endif
+
     //- COUPLED/conjugateRelTol: fixed AmgX reduction per outer iteration
     //  with the solver kept (0 = solve to conjugateTolerance every time)
     const scalar relTol_;

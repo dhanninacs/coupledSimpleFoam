@@ -1,1 +1,3 @@
 cht,262144+327680,coupled-conjugate,1,1166.0,11,yes,106.000,energy+rest=103.956 operators=0.285 assembly=0.130 residuals=0.215 tolerance=0.000 solve+residuals=3.043 flux=0.016 continuity=0.004 turbulence=0.000
+cht,262144+327680,coupled-conjugate-PETSc-pinned,1,67.3,11,yes,6.1,energy+rest=2.03 solve+residuals=1.86 (taskset -c 0)
+cht,262144+327680,coupled-conjugate-Eigen-pinned,1,844.7,11,yes,76.8,(taskset -c 0)

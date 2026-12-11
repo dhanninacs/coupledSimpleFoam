@@ -23,6 +23,11 @@
 #include <Eigen/Sparse>
 #include <Eigen/IterativeLinearSolvers>
 
+#ifdef HAVE_PETSC
+#include <mpi.h>
+#include <petscksp.h>
+#endif
+
 namespace
 {
     // The cells across a coupled patch of a conjugate region: a conformal
@@ -111,7 +116,18 @@ Foam::conjugateEnergy::conjugateEnergy
     fluid_(fluid),
     Tf_(Tf),
     rhoCp_(coupledDict.lookup<scalar>("rhoCp")),
-    solverName_(coupledDict.lookupOrDefault<word>("conjugateSolver", "Eigen")),
+    solverName_
+    (
+        coupledDict.lookupOrDefault<word>
+        (
+            "conjugateSolver",
+#ifdef HAVE_PETSC
+            "PETSc"
+#else
+            "Eigen"
+#endif
+        )
+    ),
     tolerance_(coupledDict.lookupOrDefault<scalar>("conjugateTolerance", 1e-10)),
     maxIter_(coupledDict.lookupOrDefault<label>("conjugateMaxIter", 1000)),
     smoother_
@@ -127,6 +143,7 @@ Foam::conjugateEnergy::conjugateEnergy
     seg_(0),
     solidCached_(false),
     amgx_(nullptr),
+    petscInitHere_(false),
     relTol_(coupledDict.lookupOrDefault<scalar>("conjugateRelTol", 0)),
     timing_(coupledDict.lookupOrDefault<bool>("timing", false)),
     tSetup_(0),
@@ -138,12 +155,20 @@ Foam::conjugateEnergy::conjugateEnergy
             << "the conjugate energy solve is serial (one rank)"
             << exit(FatalError);
     }
-    if (solverName_ != "AmgX" && solverName_ != "Eigen")
+    if (solverName_ != "AmgX" && solverName_ != "Eigen" && solverName_ != "PETSc")
     {
         FatalErrorInFunction
-            << "conjugateSolver is AmgX or Eigen (got " << solverName_ << ")"
+            << "conjugateSolver is PETSc, Eigen or AmgX (got " << solverName_ << ")"
             << exit(FatalError);
     }
+#ifndef HAVE_PETSC
+    if (solverName_ == "PETSc")
+    {
+        FatalErrorInFunction
+            << "conjugateSolver PETSc requested but this build has no PETSc"
+            << exit(FatalError);
+    }
+#endif
 #ifndef HAVE_AMGX
     if (solverName_ == "AmgX")
     {
@@ -209,6 +234,14 @@ Foam::conjugateEnergy::conjugateEnergy
 
 Foam::conjugateEnergy::~conjugateEnergy()
 {
+#ifdef HAVE_PETSC
+    if (petscInitHere_)
+    {
+        PetscBool fin = PETSC_FALSE;
+        PetscFinalized(&fin);
+        if (!fin) PetscFinalize();
+    }
+#endif
 #ifdef HAVE_AMGX
     if (amgx_)
     {
@@ -850,6 +883,121 @@ void Foam::conjugateEnergy::residual(scalar& res, scalar& normFactor) const
 }
 
 
+#ifdef HAVE_PETSC
+namespace
+{
+    void petscCheck(PetscErrorCode ierr, const char* what)
+    {
+        if (ierr)
+        {
+            FatalErrorInFunction
+                << "PETSc " << what << " failed with error code " << Foam::label(ierr)
+                << Foam::exit(Foam::FatalError);
+        }
+    }
+
+    // A default for an option the user did not give through petscOptions.
+    void petscDefault(const char* name, const char* value)
+    {
+        PetscBool has = PETSC_FALSE;
+        PetscOptionsHasName(nullptr, nullptr, name, &has);
+        if (!has) PetscOptionsSetValue(nullptr, name, value);
+    }
+}
+
+
+// The combined temperature system through PETSc on one rank: right-
+// preconditioned BiCGStab with hypre BoomerAMG, a fresh hierarchy every
+// outer iteration (the convection coefficients change).  Options prefixed
+// -conj_ in COUPLED/petscOptions (or PETSC_OPTIONS) override the defaults.
+Foam::label Foam::conjugateEnergy::solvePetsc(scalar initialResidual, scalar normFactor)
+{
+    const auto t0 = std::chrono::steady_clock::now();
+    PetscBool inited = PETSC_FALSE;
+    PetscInitialized(&inited);
+    if (!inited)
+    {
+        int mpiInited = 0;
+        MPI_Initialized(&mpiInited);
+        if (mpiInited) PETSC_COMM_WORLD = MPI_COMM_WORLD;
+        petscCheck(PetscInitializeNoArguments(), "initialize");
+        petscInitHere_ = true;
+    }
+    petscDefault("-conj_ksp_type", "bcgs");
+    petscDefault("-conj_pc_type", "hypre");
+    petscDefault("-conj_pc_hypre_type", "boomeramg");
+    petscDefault("-conj_pc_hypre_boomeramg_coarsen_type", "HMIS");
+    petscDefault("-conj_pc_hypre_boomeramg_interp_type", "ext+i");
+    petscDefault("-conj_pc_hypre_boomeramg_strong_threshold", "0.5");
+    petscDefault("-conj_pc_hypre_boomeramg_P_max", "4");
+    petscDefault("-conj_pc_hypre_boomeramg_agg_nl", "1");
+
+    // PETSc keeps the arrays (no copy); they outlive the Mat, destroyed below.
+    static_assert(sizeof(PetscInt) == sizeof(int), "PETSc with 32-bit indices");
+    static_assert(sizeof(PetscScalar) == sizeof(double), "real double PETSc");
+    Mat A;
+    Vec b, x;
+    KSP ksp;
+    petscCheck
+    (
+        MatCreateSeqAIJWithArrays
+        (
+            PETSC_COMM_SELF, PetscInt(n_), PetscInt(n_),
+            reinterpret_cast<PetscInt*>(rowPtr_.data()),
+            reinterpret_cast<PetscInt*>(colIdx_.data()),
+            reinterpret_cast<PetscScalar*>(values_.data()), &A
+        ),
+        "MatCreateSeqAIJWithArrays"
+    );
+    petscCheck(VecCreateSeqWithArray(PETSC_COMM_SELF, 1, PetscInt(n_), rhs_.data(), &b), "VecCreate b");
+    petscCheck(VecCreateSeqWithArray(PETSC_COMM_SELF, 1, PetscInt(n_), x_.data(), &x), "VecCreate x");
+    petscCheck(KSPCreate(PETSC_COMM_SELF, &ksp), "KSPCreate");
+    KSPSetOptionsPrefix(ksp, "conj_");
+    KSPSetOperators(ksp, A, A);
+    KSPSetPCSide(ksp, PC_RIGHT);
+    KSPSetNormType(ksp, KSP_NORM_UNPRECONDITIONED);
+
+    // OpenFOAM's normalised residual is sum|r|/normFactor <= sqrt(n)||r||_2/
+    // normFactor, so this absolute 2-norm target (with the Eigen path's 0.1
+    // margin) meets conjugateTolerance; conjugateRelTol > 0 asks instead for
+    // a fixed reduction per outer iteration.
+    const PetscReal atol = 0.1*tolerance_*normFactor/std::sqrt(scalar(n_));
+    if (relTol_ > 0)
+    {
+        KSPSetTolerances(ksp, relTol_, atol, PETSC_DEFAULT, PetscInt(maxIter_));
+    }
+    else
+    {
+        KSPSetTolerances(ksp, 1e-30, atol, PETSC_DEFAULT, PetscInt(maxIter_));
+    }
+    KSPSetInitialGuessNonzero(ksp, PETSC_TRUE);
+    petscCheck(KSPSetFromOptions(ksp), "KSPSetFromOptions");
+    petscCheck(KSPSetUp(ksp), "KSPSetUp");
+    const auto t1 = std::chrono::steady_clock::now();
+    petscCheck(KSPSolve(ksp, b, x), "KSPSolve");
+    const auto t2 = std::chrono::steady_clock::now();
+    tSetup_ = std::chrono::duration<double>(t1 - t0).count();
+    tKrylov_ = std::chrono::duration<double>(t2 - t1).count();
+
+    KSPConvergedReason reason;
+    KSPGetConvergedReason(ksp, &reason);
+    PetscInt its = 0;
+    KSPGetIterationNumber(ksp, &its);
+    if (reason < 0)
+    {
+        WarningInFunction
+            << "PETSc conjugate solve stopped with reason " << label(reason)
+            << " after " << label(its) << " iterations" << endl;
+    }
+    KSPDestroy(&ksp);
+    VecDestroy(&x);
+    VecDestroy(&b);
+    MatDestroy(&A);
+    return label(its);
+}
+#endif
+
+
 Foam::label Foam::conjugateEnergy::solveSystem(scalar initialResidual, scalar normFactor)
 {
     const scalar target = tolerance_;
@@ -877,6 +1025,13 @@ Foam::label Foam::conjugateEnergy::solveSystem(scalar initialResidual, scalar no
         x = solver.solveWithGuess(b, guess);
         return label(solver.iterations());
     }
+
+#ifdef HAVE_PETSC
+    if (solverName_ == "PETSc")
+    {
+        return solvePetsc(initialResidual, normFactor);
+    }
+#endif
 
 #ifdef HAVE_AMGX
     const auto tSystem0 = std::chrono::steady_clock::now();

@@ -39,7 +39,7 @@ COUPLED
     // conjugate heat transfer: run with -region fluid
     solidRegions     (solid);   // regions from splitMeshRegions -cellZones
     rhoCp            1e5;       // fluid rho*Cp, J/m^3/K
-    conjugateSolver  AmgX;      // or Eigen (CPU)
+    conjugateSolver  AmgX;      // or PETSc (CPU, BoomerAMG) or Eigen (CPU, ILUT)
     conjugateTolerance 1e-9;
     // conjugateRelTol 1e-3;    // optional: reduce by this factor per outer iteration,
                                 // one AmgX solver kept and re-setup (default 0: a new

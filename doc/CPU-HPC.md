@@ -96,7 +96,7 @@ The research and the baseline reorder the steps in the roadmap. New order, with 
 
 | Order | Step | Why now | Done when |
 | --- | --- | --- | --- |
-| 1 | **4.5a Conjugate temperature through PETSc** (BoomerAMG-preconditioned CG/BiCGStab), serial first | 98% of a conjugate iteration is the Eigen ILUT solve; PETSc is already a dependency | cht case: conjugate mode faster than `foamMultiRun` on one core, same answer to 1e-8 |
+| 1 | **4.5a Conjugate temperature through PETSc** (done, section 4) (BoomerAMG-preconditioned CG/BiCGStab), serial first | 98% of a conjugate iteration is the Eigen ILUT solve; PETSc is already a dependency | cht case: conjugate mode faster than `foamMultiRun` on one core, same answer to 1e-8 |
 | 2 | **4.5b Parallel conjugate assembly** | The same solve then runs on N ranks; no patch pair has to stay on one processor (the ESI limit) | cht on 8 ranks faster than `foamMultiRun` on 8 |
 | 3 | **4.4 Case-aware defaults** | The cavity's 100 outer iterations; one recipe does not fit closed and through-flow cases | cavity converges in under 30 outer iterations with no hand tuning |
 | 4 | **4.3 CPU block AMG** (port of gpuAMG, FP32 cycle inside FP64 Krylov) | 56-95% of every iteration is the p-U solve, and its scaling is the cap | p-U solve 2x faster than the fieldsplit recipe on 1 and 8 ranks |
@@ -105,3 +105,25 @@ The research and the baseline reorder the steps in the roadmap. New order, with 
 | 7 | **4.7 Small cases**, **4.8 cluster recipes** and a multi-node scaling run | Needs a cluster; the single-node baseline above is the reference | 1-4 node table in this file |
 
 Every step re-runs `bench_cpu.sh` and adds its rows here, so each claim stays measured.
+
+## 4. Results by step
+
+### 4.5a Conjugate temperature through PETSc
+
+`conjugateSolver PETSc` (now the default when PETSc is built in) solves the combined fluid-solid
+temperature system with right-preconditioned BiCGStab and hypre BoomerAMG (HMIS coarsening,
+ext+i interpolation), a fresh hierarchy every outer iteration. Options prefixed `-conj_` in
+`petscOptions` override any default. Still one rank.
+
+cht case, one core pinned (`taskset -c 0`), same build:
+
+| conjugateSolver | Wall | Outer iterations | Temperature solve per iteration |
+| --- | ---: | ---: | ---: |
+| Eigen (BiCGStab + ILUT) | 845 s | 11 | about 75 s |
+| **PETSc (BiCGStab + BoomerAMG)** | **67 s** | 11 | 1.8 s (1.0 s AMG setup, 0.8 s Krylov) |
+
+13x faster, and now 7x faster than `foamMultiRun` on one core (475 s). U and p are identical and
+T agrees to 1.7e-9 of its range (the solve tolerance is 1e-9). The `cyclicConjugate` tutorial
+passes with Eigen, PETSc and the default alike (cyclic T mismatch 5.7e-14). The temperature
+solve is now a third of an iteration rather than 98%; `foamMultiRun` on 8 ranks (118 s) is still
+faster than this one core, which is what 4.5b (parallel assembly) is for.
