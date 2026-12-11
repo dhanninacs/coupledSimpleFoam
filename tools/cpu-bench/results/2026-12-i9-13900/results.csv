@@ -1,0 +1,16 @@
+case,cells,solver,np,wall_s,outer,converged,s_per_outer,sections
+cavity,512000,coupled,1,1996.6,99,yes,20.168,energy+rest=0.000 operators=0.596 assembly=0.228 residuals=0.394 tolerance=0.000 solve+residuals=19.219 flux=0.036 continuity=0.011 turbulence=0.000
+cavity,512000,coupled,4,901.1,100,yes,9.011,energy+rest=0.000 operators=0.243 assembly=0.086 residuals=0.203 tolerance=0.000 solve+residuals=8.597 flux=0.017 continuity=0.005 turbulence=0.000
+cavity,512000,coupled,8,687.6,98,yes,7.016,energy+rest=0.000 operators=0.193 assembly=0.062 residuals=0.153 tolerance=0.000 solve+residuals=6.695 flux=0.014 continuity=0.003 turbulence=0.000
+duct-energy,512000,coupled,1,178.1,11,yes,16.191,energy+rest=5.909 operators=0.539 assembly=0.222 residuals=0.425 tolerance=0.000 solve+residuals=9.047 flux=0.038 continuity=0.009 turbulence=0.000
+duct-energy,512000,foamRun-fluid,1,1188.5,481,yes,2.471,
+duct-energy,512000,coupled,4,75.9,11,yes,6.900,energy+rest=2.452 operators=0.243 assembly=0.084 residuals=0.193 tolerance=0.000 solve+residuals=3.870 flux=0.015 continuity=0.004 turbulence=0.000
+duct-energy,512000,foamRun-fluid,4,437.0,483,yes,0.905,
+duct-energy,512000,coupled,8,61.7,11,yes,5.609,energy+rest=1.946 operators=0.176 assembly=0.057 residuals=0.169 tolerance=0.000 solve+residuals=3.223 flux=0.013 continuity=0.003 turbulence=0.000
+duct-energy,512000,foamRun-fluid,8,327.5,485,yes,0.675,
+cht,262144+327680,foamMultiRun,1,475.3,344,yes,1.382,
+cht,262144+327680,foamMultiRun,4,165.4,345,yes,0.479,
+cht,262144+327680,foamMultiRun,8,117.7,346,yes,0.340,
+cavity,512000,foamRun,8,631.1,1251,yes,0.504,
+cavity,512000,foamRun,4,820.6,1248,yes,0.658,
+cavity,512000,foamRun,1,1660.5,1242,yes,1.337,

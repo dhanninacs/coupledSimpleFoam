@@ -300,6 +300,7 @@ selection procedure and the full limitation list are in
 | [`doc/USAGE.md`](doc/USAGE.md) | The `COUPLED` dictionary key by key, preconditioner and tolerance guidance, and the full list of limitations |
 | [`doc/GPU-AMGX.md`](doc/GPU-AMGX.md) | The AmgX GPU backend, the conjugate mode, the measurements on GPU and CPU, building on Linux and FoamWin, limits |
 | [`doc/BENCHMARKS.md`](doc/BENCHMARKS.md) | Iteration counts and wall-clock measurements against segregated SIMPLE, MPI scaling, the preconditioner study, the four-point size sweep and the tuned large-case configuration |
+| [`doc/CPU-HPC.md`](doc/CPU-HPC.md) | CPU and cluster work (roadmap Phase 4): what other OpenFOAM lines do, the single-node baseline against `foamRun` and `foamMultiRun`, and the step order |
 | [`doc/VALIDATION.md`](doc/VALIDATION.md) | Verification evidence: discrete continuity, agreement with segregated references, parallel-vs-serial reproduction, regression gates |
 | [`doc/DEVELOPMENT.md`](doc/DEVELOPMENT.md) | Code layout, the OpenFOAM 14 API notes the implementation depends on, and how to add a backend |
 | [`doc/REFERENCES.md`](doc/REFERENCES.md) | Literature and software references |

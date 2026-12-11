@@ -7,7 +7,7 @@
 # The COUPLED strings are coupledSimpleFoam's own: CPU from doc/BENCHMARKS.md 9.2, device from
 # coupledSimpleFoam-gpu doc/USAGE-GPU.md section 1.
 set -euo pipefail
-root="$HOME/gpu-bench"
+root="${BENCH_ROOT:-$HOME/gpu-bench}"
 mkdir -p "$root"
 
 header() { printf 'FoamFile\n{\n    format ascii;\n    class %s;\n    object %s;\n}\n' "$1" "$2"; }

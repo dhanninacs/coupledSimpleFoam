@@ -1,0 +1,107 @@
+# coupledSimpleFoam on CPU clusters: research and baseline
+
+Phase 4 of the [FoamWin roadmap](https://github.com/dhanninacs/foamWin/blob/main/ROADMAP.md) aims to make
+coupledSimpleFoam the fast choice on CPU workstations and clusters for plain, heat-transfer (CHT) and
+multi-region cases. This document records two things: what other OpenFOAM lines and the literature do,
+and where coupledSimpleFoam stands today (step 4.1), so that every later step has something to beat.
+
+## 1. What others do
+
+| Where | Pressure-velocity coupling | CHT / multi-region coupling | Linear solver | What it tells us |
+| --- | --- | --- | --- | --- |
+| **OpenFOAM Foundation v14** (`foamRun`, `foamMultiRun`) | Segregated SIMPLE/PIMPLE | Partitioned. Each region's solver module runs in turn inside one PIMPLE outer loop, and the interface goes through the `coupledTemperature` boundary condition (`applications/solvers/foamMultiRun/foamMultiRun.C`). | GAMG, PCG/PBiCGStab, per field | Our reference. Partitioned coupling needs many outer iterations, because the interface heat balance closes only at convergence. On the smoke case: `foamMultiRun` 55 iterations, coupledSimpleFoam's conjugate mode 13. |
+| **OpenFOAM ESI v2112+** | Segregated. External solvers through PETSc4FOAM (PETSc/hypre) and amgx4Foam, plus the Ginkgo layer OGL from the exaFOAM project. | `useImplicit true;` on `cyclic`/`cyclicAMI`/`cyclicACMI`/`mapped` patches turns coupled faces into virtual internal faces, so one temperature matrix spans the solid and fluid regions (tutorial `chtMultiRegionSimpleFoam/cpuCabinet`). Release notes say it converges more easily, without speed-up figures. In parallel, AMI/ACMI pairs must stay on one processor, and GAMG needs `agglomerator assembledFaceAreaPair`. | Same, plus the external libraries | Monolithic temperature across regions is the direction ESI took too. Its parallel limits (the patch pair kept on one rank, agglomeration caveats) are the ones 4.5 must avoid by design. |
+| **foam-extend 4.1** (`pUCoupledFoam`, Uroic & Jasak) | Block-coupled p-U | A monolithic CHT solver (the basis Tandis et al. extended) | Block AMG with block-SAMG coarsening and ILUC0 smoothers | The closest relative. Release notes say about 3x faster and 3x the memory on its tutorial; user reports say a coupled iteration can cost more than PISO's. Purpose-built block AMG is what made it work. |
+| **Mangani, Buchmayr, Darwish** (fully coupled OpenFOAM solver, 2014 onward) | Block-coupled p-U, Rhie-Chow, k-omega SST, MRF and multi-block | Implicit across mesh-block interfaces | Block-coupled AMG of their own (PETSc in the 2010 prototype) | Same algorithm family as coupledSimpleFoam. They also needed a purpose-built block AMG. |
+| **Oliani et al. 2024** (ICSFoam + AmgX, arXiv:2403.07882) | Coupled, density- and pressure-based | - | CPU: GMRES with LU-SGS. GPU: AmgX through `amgxCoupled4Foam`. | On the CPU about 80% of a coupled iteration is the linear solve. Offloading it gave more than 4x overall on the NASA CRM. The linear solver is the lever, as for us. |
+| **Tandis, Cardiff, Ashrafizadeh 2025** (OpenFOAM Journal 5, 38-58) | - | Compares OpenFOAM's partitioned CHT solvers with a monolithic one (foam-extend 4.0, extended to many regions) | - | Monolithic beats partitioned, "particularly" with more than two regions. This supports one energy system for all regions (4.5, 4.6). |
+| **Brogi et al. 2022** (arXiv:2209.06105) | - | - | OpenFOAM's mixed-precision (SPDP) mode: single precision outside the linear solvers | On CPUs single precision is worth up to 2x where memory-bound (1.9x on the cavity), and 1.1-1.4x overall in mixed mode. The answer matches double precision when the linear algebra stays in double. This supports an FP32 multigrid cycle inside an FP64 Krylov solve (4.3). |
+| **exaFOAM** (EU HPC project, 2021-2024) | - | - | Improved I/O, PETSc/Ginkgo layers, load balancing | OpenFOAM ran on 500,000 cores of HLRS Hawk, and memory bandwidth decided strong scaling. The node-count lever only pays if communication stays small. |
+
+Three conclusions shape the plan:
+
+1. **Every successful coupled CPU solver has its own block AMG.** foam-extend, Mangani et al.
+   and the hypre systems-AMG experiment in [BENCHMARKS.md](BENCHMARKS.md) 9.3 all point to
+   one design: block-aware coarsening, block smoothers, and a Galerkin coarse operator.
+   gpuSimpleFoam's gpuAMG is already that design on the GPU, 5-10x faster than block AmgX
+   there, so step 4.3 is a port, not a research project.
+2. **Monolithic multi-region coupling is the consensus.** ESI added implicit coupled patches,
+   and the CHT literature finds monolithic best with more than two regions. coupledSimpleFoam's
+   conjugate mode is already monolithic, but serial. Making it parallel (4.5) is the
+   largest gap: a CHT case can't use more than one core today.
+3. **Memory bandwidth, not flops, limits the CPU.** Single-precision multigrid cycles and fewer
+   matrix passes are the levers, more than extra cores.
+
+## 2. Baseline (step 4.1)
+
+Measured with [tools/cpu-bench/bench_cpu.sh](../tools/cpu-bench/bench_cpu.sh) on public,
+generated cases (no user geometry). Raw rows, timing sections and the machine description are in
+[tools/cpu-bench/results/2026-12-i9-13900](../tools/cpu-bench/results/2026-12-i9-13900).
+
+**Machine:** one i9-13900 (24 cores visible to WSL2, Ubuntu 24.04, OpenFOAM 14, PETSc 3.19.6),
+MPI ranks bound to cores, `OMP_NUM_THREADS=1`. Another 8-rank job shared the machine for the whole
+run (load 8-12), so the 8-rank rows are pessimistic for both solvers. All runs went to their
+`residualControl` targets; wall time includes start-up.
+
+**Cases:**
+
+- **cavity:** lid-driven cube, 80^3 = 512,000 cells, laminar. coupledSimpleFoam uses its tuned
+  pseudo-transient PETSc recipe (flexible BiCGStab with a Schur fieldsplit and BoomerAMG on p).
+- **duct-energy:** heated laminar duct, 512,000 cells, energy on. Reference `foamRun -solver fluid`.
+- **cht:** fluid channel (262,144 cells) over a solid slab (327,680 cells). Reference
+  `foamMultiRun`; coupledSimpleFoam runs its monolithic conjugate mode.
+
+| Case | Solver | 1 rank | 4 ranks | 8 ranks | Outer iterations |
+| --- | --- | ---: | ---: | ---: | ---: |
+| cavity | coupledSimpleFoam | 1997 s | 901 s | 688 s | 98-100 |
+| cavity | `foamRun` | **1661 s** | **821 s** | **631 s** | 1242-1251 |
+| duct-energy | coupledSimpleFoam | **178 s** | **76 s** | **62 s** | 11 |
+| duct-energy | `foamRun -solver fluid` | 1189 s | 437 s | 328 s | 481-485 |
+| cht | coupledSimpleFoam, conjugate | 1166 s | refused | refused | 11 |
+| cht | `foamMultiRun` | **475 s** | **165 s** | **118 s** | 344-346 |
+
+Where a coupled iteration's time goes (from `timing yes;`, seconds per outer iteration):
+
+| Case, ranks | Total | p-U linear solve | Energy solve and rest | Assembly + operators + residuals |
+| --- | ---: | ---: | ---: | ---: |
+| cavity, 1 | 20.2 | 19.2 (95%) | - | 1.2 |
+| cavity, 8 | 7.0 | 6.7 (95%) | - | 0.4 |
+| duct-energy, 1 | 16.2 | 9.0 (56%) | 5.9 (36%) | 1.2 |
+| duct-energy, 8 | 5.6 | 3.2 (57%) | 1.9 (35%) | 0.4 |
+| cht, 1 | 106 | 3.0 (3%) | **104 (98%)** | 0.6 |
+
+What the numbers say:
+
+1. **Where the coupled method fits, it already wins:** 5-7x faster than `foamRun` on the heated
+   duct at every rank count, because it needs 11 outer iterations instead of about 480. On the
+   closed cavity it is 1.1-1.2x *slower* than `foamRun`: 100 coupled iterations at 7-20 s each
+   do not beat 1250 segregated ones at 0.5-1.3 s.
+2. **The linear solve is almost all of the time.** Assembly, operators and residuals are 5-8% of
+   an iteration. Step 4.2 (faster assembly) is therefore worth little until the solves are faster;
+   it moves down the list.
+3. **Strong scaling is weak.** 1 to 8 ranks gives 2.9x for coupledSimpleFoam on both cavity and duct,
+   against 3.6-4.0x for the segregated solvers. The p-U solve itself scales 2.9x: the fieldsplit/
+   BoomerAMG setup and its global reductions, not assembly, cap it.
+4. **The cavity needs ~100 outer iterations** with the tuned pseudo-transient recipe, against 11 on
+   the duct. The recipe was tuned on a through-flow duct; a closed recirculating flow wants a
+   different pseudo-time step. That is what step 4.4 (defaults chosen from the case) has to fix.
+5. **The conjugate mode is the largest gap.** Its temperature system goes to Eigen's serial
+   BiCGStab with ILUT: 104 s of every 106 s iteration, and it refuses to run on more than one rank.
+   `foamMultiRun` is 2.5x faster on one core and 10x faster on eight, despite needing 31x the
+   outer iterations. The coupled method's iteration advantage is being thrown away in one solve.
+
+## 3. The plan, refined
+
+The research and the baseline reorder the steps in the roadmap. New order, with what "done" means:
+
+| Order | Step | Why now | Done when |
+| --- | --- | --- | --- |
+| 1 | **4.5a Conjugate temperature through PETSc** (BoomerAMG-preconditioned CG/BiCGStab), serial first | 98% of a conjugate iteration is the Eigen ILUT solve; PETSc is already a dependency | cht case: conjugate mode faster than `foamMultiRun` on one core, same answer to 1e-8 |
+| 2 | **4.5b Parallel conjugate assembly** | The same solve then runs on N ranks; no patch pair has to stay on one processor (the ESI limit) | cht on 8 ranks faster than `foamMultiRun` on 8 |
+| 3 | **4.4 Case-aware defaults** | The cavity's 100 outer iterations; one recipe does not fit closed and through-flow cases | cavity converges in under 30 outer iterations with no hand tuning |
+| 4 | **4.3 CPU block AMG** (port of gpuAMG, FP32 cycle inside FP64 Krylov) | 56-95% of every iteration is the p-U solve, and its scaling is the cap | p-U solve 2x faster than the fieldsplit recipe on 1 and 8 ranks |
+| 5 | **4.6 Multi-region**, reading `foamMultiRun`'s layout | Builds on 4.5; monolithic is the consensus beyond two regions | a 3-region public case runs unchanged from `foamMultiRun`'s files |
+| 6 | **4.2 Assembly**, MPI + OpenMP | Only 5-8% today; worth it once the solves shrink | assembly under 3% of an iteration |
+| 7 | **4.7 Small cases**, **4.8 cluster recipes** and a multi-node scaling run | Needs a cluster; the single-node baseline above is the reference | 1-4 node table in this file |
+
+Every step re-runs `bench_cpu.sh` and adds its rows here, so each claim stays measured.

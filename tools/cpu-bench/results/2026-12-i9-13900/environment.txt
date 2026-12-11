@@ -1,0 +1,14 @@
+host: 24 cores visible to WSL, 13th Gen Intel(R) Core(TM) i9-13900
+load before: 8.77 9.00 9.05
+coupledSimpleFoam: /home/csdhan/csf-p4bin/bin/coupledSimpleFoam, OMP_NUM_THREADS=1
+date: 2026-12-11T23:16:55+11:00
+host: 24 cores visible to WSL, 13th Gen Intel(R) Core(TM) i9-13900
+load before: 11.49 11.88 11.06
+coupledSimpleFoam: /home/csdhan/csf-p4bin/bin/coupledSimpleFoam, OMP_NUM_THREADS=1
+date: 2026-12-12T00:12:34+11:00
+load after: 15.41 12.57 11.85
+host: 24 cores visible to WSL, 13th Gen Intel(R) Core(TM) i9-13900
+load before: 12.49 12.13 11.73
+coupledSimpleFoam: /home/csdhan/csf-p4bin/bin/coupledSimpleFoam, OMP_NUM_THREADS=1
+date: 2026-12-12T01:24:50+11:00
+load after: 9.05 8.96 9.54

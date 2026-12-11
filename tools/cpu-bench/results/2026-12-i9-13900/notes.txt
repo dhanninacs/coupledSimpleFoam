@@ -1,0 +1,1 @@
+coupled-conjugate at 2 ranks: refused, "the conjugate energy solve is serial (one rank)" (src/coupledSimpleFoam/conjugateEnergy.C)
