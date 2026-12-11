@@ -173,12 +173,82 @@ int main(int argc, char *argv[])
     // ------------------------------------------------------------ controls
     // Read before the fields, because COUPLED/solveEnergy decides whether the
     // temperature field is constructed at all.
-    const dictionary coupledDict
+    dictionary coupledDict
     (
         mesh.solution().found("COUPLED")
       ? mesh.solution().subDict("COUPLED")
       : dictionary::null
     );
+
+    // ---------------------------------------------- case-aware defaults
+    // Entries the case leaves out are chosen from the case, so a COUPLED
+    // dictionary with only nOuterIterations runs the fast recipe:
+    //   linearSolver       PETSc when built in and the run is parallel or the
+    //                      mesh has more than 20000 cells, else SparseLU
+    //   pseudoTransient    yes for steady runs on PETSc or AmgX
+    //                      (pseudoCo default 10)
+    //   adaptiveTolerance  yes on PETSc or AmgX
+    //   pcReuseInterval    8 on PETSc
+    // An entry the case sets is never overridden.  The chosen values are
+    // written to the log.
+    {
+        const label nGlobal = returnReduce(mesh.nCells(), sumOp<label>());
+        DynamicList<word> chosen;
+
+        if (!coupledDict.found("linearSolver"))
+        {
+            word b("SparseLU");
+            #ifdef HAVE_PETSC
+            if (Pstream::parRun() || nGlobal > 20000) { b = "PETSc"; }
+            #endif
+            coupledDict.add("linearSolver", b);
+            chosen.append("linearSolver " + b);
+        }
+
+        // An iterative backend solves each outer iteration only to the
+        // adaptive tolerance, and without pseudo-time damping the Picard
+        // iteration then stalls on recirculating flows (a 64k-cell lid-driven
+        // cube: no damping stalls, pseudoCo 50 takes 171 outer iterations,
+        // pseudoCo 10 takes 55).  The direct SparseLU backend solves exactly
+        // and converges fastest undamped (stripChannel: 25 against 35), so
+        // both defaults follow the backend.
+        const word b(coupledDict.lookup("linearSolver"));
+        const bool iterative = (b == "PETSc" || b == "AmgX");
+
+        if
+        (
+            iterative
+         && !coupledDict.found("pseudoTransient")
+         && !coupledDict.lookupOrDefault<Switch>("transient", Switch(false))
+        )
+        {
+            coupledDict.add("pseudoTransient", Switch(true));
+            chosen.append("pseudoTransient yes");
+        }
+
+        if (iterative && !coupledDict.found("adaptiveTolerance"))
+        {
+            coupledDict.add("adaptiveTolerance", Switch(true));
+            chosen.append("adaptiveTolerance yes");
+        }
+
+        // Rebuilding the PETSc preconditioner every outer iteration costs
+        // more than the extra Krylov iterations of reusing it: 64k-cell
+        // heated duct 21.5 s rebuilt each iteration, 14.7 s reused for 8.
+        if (b == "PETSc" && !coupledDict.found("pcReuseInterval"))
+        {
+            coupledDict.add("pcReuseInterval", label(8));
+            chosen.append("pcReuseInterval 8");
+        }
+
+        if (chosen.size())
+        {
+            Info<< "COUPLED defaults chosen for this case (" << nGlobal
+                << " cells):";
+            forAll(chosen, i) { Info<< " " << chosen[i] << ";"; }
+            Info<< nl << endl;
+        }
+    }
 
     #include "createFields.H"
 
@@ -198,7 +268,7 @@ int main(int argc, char *argv[])
         coupledDict.lookupOrDefault<Switch>("pseudoTransient", Switch(false))
     );
     const scalar pseudoCo =
-        coupledDict.lookupOrDefault<scalar>("pseudoCo", 200.0);
+        coupledDict.lookupOrDefault<scalar>("pseudoCo", 10.0);
 
     // First-order transient (implicit Euler) p-U. Reuses the pseudo-transient
     // diagonal with V/dt instead of the pseudo-time step; one coupled solve per
@@ -920,9 +990,17 @@ int main(int argc, char *argv[])
         }
 
         // ------------------------------------------------ Rhie-Chow D_f
+        // Pseudo-time damping is left out of D_f: it vanishes from the
+        // momentum rows at convergence, and in D_f it would make the
+        // converged answer depend on pseudoCo (stripChannel pressure drop
+        // 0.79304 at pseudoCo 10 against 0.79285 undamped, unchanged by
+        // tighter residuals).  A true transient keeps V/dt in D_f.
         forAll(rAU, celli)
         {
-            rAU[celli] = rcFactor*mesh.V()[celli]/cmptAv(aP[celli]);
+            const scalar aPc =
+                cmptAv(aP[celli])
+              - ((pseudoTransient && !transient) ? dtauDiag[celli] : 0.0);
+            rAU[celli] = rcFactor*mesh.V()[celli]/aPc;
         }
         rAU.correctBoundaryConditions();
 

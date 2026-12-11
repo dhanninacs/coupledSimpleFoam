@@ -67,32 +67,34 @@ Foam::petscCoupledSolver::petscCoupledSolver(const dictionary& dict)
         (
             "petscOptions",
             // Fieldsplit-Schur with hypre BoomerAMG on the Schur block: the
-            // only configuration that is both fast and robust on every mesh
-            // topology tested.  On the 2-D periodic interrupted-fin channel
-            // (stripChannel) it converges in 25 outer iterations and matches
-            // the serial direct reference pressure drop to all reported
-            // digits, where Schur+GAMG diverges; on the 483k-cell
-            // snappyHexMesh interrupted-fin unit cell it takes 24 outer
-            // iterations at ~3.8 s per outer iteration against 12.2 s with
-            // GAMG on the Schur block.  Alternatives:
-            //   ASM/ILU        robust in 2-D, does not scale to the 3-D
-            //                  unstructured unit cell
-            //   Schur+GAMG     fast on cavity and 3-D meshes, diverges on
-            //                  the interrupted-fin channel
-            //   Schur+hypre    fast and robust on all cases tested
-            //                  (default)
+            // only family that is both fast and robust on every mesh
+            // topology tested (ASM/ILU does not scale to 3-D unstructured
+            // meshes; Schur+GAMG diverges on the interrupted-fin channel).
+            // Upper factorisation with the a11 Schur preconditioner, FBCGS
+            // and BoomerAMG tuned for 3-D (HMIS, ext+i, P_max 4,
+            // aggressive coarsening on the first level): on 64k-cell
+            // cavity and heated-duct cases 9.0 s and 3.6 s, against 99 s and
+            // 14.7 s for the previous default (full factorisation, selfp,
+            // FGMRES, BoomerAMG defaults) with the same outer iterations.
             string
             (
-                "-ksp_type fgmres "
+                "-ksp_type fbcgs "
                 "-pc_type fieldsplit -pc_fieldsplit_type schur "
-                "-pc_fieldsplit_schur_fact_type full "
-                "-pc_fieldsplit_schur_precondition selfp "
+                "-pc_fieldsplit_schur_fact_type upper "
+                "-pc_fieldsplit_schur_precondition a11 "
                 "-pc_fieldsplit_0_fields 0,1,2 -pc_fieldsplit_1_fields 3 "
                 "-fieldsplit_0_ksp_type preonly "
                 "-fieldsplit_0_pc_type bjacobi -fieldsplit_0_sub_pc_type ilu "
                 "-fieldsplit_1_ksp_type preonly "
                 "-fieldsplit_1_pc_type hypre "
-                "-fieldsplit_1_pc_hypre_type boomeramg"
+                "-fieldsplit_1_pc_hypre_type boomeramg "
+                "-fieldsplit_1_pc_hypre_boomeramg_strong_threshold 0.5 "
+                "-fieldsplit_1_pc_hypre_boomeramg_coarsen_type HMIS "
+                "-fieldsplit_1_pc_hypre_boomeramg_interp_type ext+i "
+                "-fieldsplit_1_pc_hypre_boomeramg_P_max 4 "
+                "-fieldsplit_1_pc_hypre_boomeramg_truncfactor 0.3 "
+                "-fieldsplit_1_pc_hypre_boomeramg_agg_nl 1 "
+                "-fieldsplit_1_pc_hypre_boomeramg_relax_type_all SOR/Jacobi"
             )
         )
     ),

@@ -484,9 +484,10 @@ this table. The `selfp` Schur approximation forms an explicit sparse matrix
 product every outer iteration; at 1.93M unknowns that is affordable, and at
 8.6M unknowns it becomes the dominant cost and is replaced by the `a11` option,
 which reuses the pressure block the assembly already builds (Section 8.1).
-`selfp` remains the shipped default
-because it is the more robust of the two on small and strongly non-orthogonal
-meshes, which is the majority of what the solver is pointed at.
+`selfp` was the shipped default until Phase 4.4, which made `a11` (with the rest
+of the tuned string) the default after measuring it on small, 2-D and sheared
+meshes (USAGE 2.4); `selfp` still needs fewer outer iterations at 80°
+non-orthogonality.
 
 ### 5.3 Inner tolerance is regime-dependent and cannot be set once
 
@@ -854,9 +855,9 @@ Screening at 8.6 million unknowns, three outer iterations each:
 | `a11` + BoomerAMG (own pressure block) | **98.7** |
 | ASM(1) / ILU(1) | 112.3 |
 | `selfp` + BoomerAMG, `relTol` 1e-3 | 278 |
-| `selfp` + BoomerAMG, `relTol` 1e-6 (shipped default) | 555 |
+| `selfp` + BoomerAMG, `relTol` 1e-6 (then the shipped default) | 555 |
 
-The shipped `selfp` default forms an explicit sparse matrix product for the
+The `selfp` option (then the default) forms an explicit sparse matrix product for the
 Schur approximation and rebuilds it every outer iteration; at this size that
 product dominates the solve. The `a11` option uses the solver's own implicit
 pressure-Laplacian block instead, which costs nothing to form and, on this

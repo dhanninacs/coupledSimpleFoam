@@ -159,22 +159,22 @@ Every value below is measured, not estimated.
 | Case | Cells | Unknowns | Coupled iterations (serial / 4 ranks) | Δp, m²/s² (serial / 4 ranks) | Segregated SIMPLE |
 |---|---|---|---|---|---|
 | `cavity` | 4 096 | 16 384 | 12 / — | pressure pinned, no Δp | 755 iterations |
-| `stripChannel` | 10 920 | 43 680 | 25 / 25 | 0.79284956 / 0.79284956 | 195 iterations, 0.79590565 |
-| `finnedDuct` | 12 048 | 48 192 | 16 / 16 | 0.5413873 / 0.5413873 | 72 iterations, 0.54431523 |
-| `stripChannelRAS` | 10 920 | 43 680 | 146 / 140 | 0.79310179 / 0.7931016 | 195 iterations, 0.79615726 |
+| `stripChannel` | 10 920 | 43 680 | 25 / 36 | 0.79284956 / 0.79285049 | 195 iterations, 0.79590565 |
+| `finnedDuct` | 12 048 | 48 192 | 16 / 22 | 0.5413873 / 0.54138696 | 72 iterations, 0.54431523 |
+| `stripChannelRAS` | 10 920 | 43 680 | 146 / 140 | 0.79309206 / 0.79309189 | 195 iterations, 0.79615726 |
 | `heatedDuct` | 8 000 | 32 000 | 11 / 11 | 13.0918221595 / 13.0918221595 | 177 iterations, 13.1185022898 |
 
 `heatedDuct` additionally reports a wall heat flux of 1.7944553015 K m³/s and a
 Nusselt number of 7.5416 at x = 8.975 m against the exact parallel-plate value
 of 7.5407.
 
-The two laminar flow-through cases reproduce their pressure drop **to every
-printed digit in serial and under MPI**, on different linear-algebra backends.
-`stripChannelRAS` does not, and cannot: `nut` changes the operator between
-outer iterations, so the small difference between an exact direct solve and a
-PETSc solve at `relTol 1e-8` moves the iteration path. Its serial figures are
-the reproducible ones.
+The serial runs use the exact direct solve. Under MPI the cases leave the
+linear solver to the defaults chosen for PETSc (pseudo-time damping, an
+adaptive inner tolerance, preconditioner reuse), which take more outer
+iterations but each is far cheaper; the parallel pressure drops agree with the
+serial ones to 6 significant digits. The serial figures are the reproducible
+ones.
 
 Each case README states its own tolerance. `cavity`, `stripChannel` and
-`finnedDuct` should match their iteration counts exactly; a change there means
+`finnedDuct` should match their serial iteration counts exactly; a change there means
 the setup or the solver changed.

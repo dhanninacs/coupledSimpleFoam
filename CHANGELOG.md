@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Pseudo-time damping no longer changes the converged answer. `V/dtau` was in the Rhie-Chow
+  coefficient `D_f = V/aP`, so the result depended on `pseudoCo`: stripChannel's pressure drop was
+  0.79304 at `pseudoCo 10` against 0.79285 undamped, and tighter residuals did not move it. `D_f`
+  now leaves it out; the same run gives 0.79285239. A case that sets `pseudoTransient yes` can move
+  slightly (stripChannelRAS: 0.79310179 to 0.79309206).
+
 - `linearSolver AmgX` no longer diverges on closed domains with the default smoother. On a laminar
   3D lid-driven cavity (pressure pinned at one cell) multicolour GS stalled at `maxLinearIter` from
   262k cells up and sometimes diverged; DILU converged it, while DILU is the smoother that fails on
@@ -32,6 +38,17 @@ All notable changes to this project are documented here. The format follows
   default on an RTX 4000 Ada. `amgxTiming yes` prints the time per solve phase.
 
 ### Changed
+
+- `COUPLED` entries a case leaves out are chosen from the case (Phase 4.4), and the log names
+  them: `linearSolver PETSc` when PETSc is built in and the run is parallel or above 20,000 cells
+  (else `SparseLU`); on PETSc or AmgX `pseudoTransient yes` at `pseudoCo 10` and
+  `adaptiveTolerance yes`; on PETSc `pcReuseInterval 8`. An entry the case sets is never changed,
+  so the tutorials' serial runs are unchanged. `pseudoCo` defaults to 10 (was 200).
+- The default `petscOptions` is the large-case string of USAGE 3.6 (upper factorisation, `a11`,
+  FBCGS, BoomerAMG with 3-D settings) instead of `full`/`selfp`/FGMRES: 64k-cell cube 99 s to
+  9.0 s, stripChannel 12.8 s to 1.2 s. On an 80° non-orthogonal mesh it needs more outer iterations
+  (450 against 259) for the same wall time. A 512k-cell lid-driven cube with a bare `COUPLED`
+  dictionary now runs in 62.3 s on 8 ranks, against 264.0 s with the earlier hand-tuned recipe.
 
 - `solver AmgX;` picks its default recipe from the matrix (issue #11): PCG with
   L1-Jacobi for a symmetric matrix (pressure, `pcorr`), PBiCGStab with

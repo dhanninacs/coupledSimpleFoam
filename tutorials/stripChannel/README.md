@@ -111,13 +111,15 @@ ranks:
 | Quantity | Serial | 4 ranks | Tolerance |
 |---|---|---|---|
 | Backend reported | `EigenSparseLU` | `PETSc` | — |
-| Coupled outer iterations | **25** | **25** | exact |
-| Inlet-to-outlet Δp | **0.79284956** | **0.79284956** | all 8 digits; identical serial and parallel |
+| Coupled outer iterations | **25** | **36** | serial exact |
+| Inlet-to-outlet Δp | **0.79284956** | **0.79285049** | 6 digits between serial and parallel |
 | Final `sum\|div(phi)\|` | 8.6e-15 | ~5e-13 | order of magnitude |
 
 Segregated reference on the identical mesh and schemes: **195 iterations**,
 Δp = **0.79590565** m²/s². The two solvers agree on the pressure drop to
-**0.38 %**, with **7.8× fewer outer iterations** for the coupled solve.
+**0.38 %**, with **7.8× fewer outer iterations** for the coupled solve. The 4-rank run uses the PETSc defaults chosen for an iterative
+backend (pseudo-time damping, adaptive inner tolerance), so it takes more
+outer iterations than the exact serial solve and agrees with it to 6 digits.
 
 `Allrun` prints these values and warns if the iteration count differs from 25.
 

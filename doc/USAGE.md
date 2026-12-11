@@ -492,6 +492,7 @@ COUPLED
     // ---- backend --------------------------------------------------------
     linearSolver        SparseLU; // SparseLU | BiCGSTAB (Eigen, serial only)
                                   // PETSc (serial and MPI)
+                                  // default chosen from the case, see 2.7
 
     // ---- pressure level --------------------------------------------------
     pRefCell            0;        // GLOBAL cell index
@@ -501,8 +502,8 @@ COUPLED
     rhieChowFactor      1.0;      // scale on D_f = V/aP
 
     // ---- pseudo-transient continuation -----------------------------------
-    pseudoTransient     no;
-    pseudoCo            200;
+    pseudoTransient     no;       // yes by default on PETSc/AmgX, see 2.7
+    pseudoCo            10;
     pseudoUref          0;        // 0 -> auto, from max|U|
 
     // ---- Eigen backend ---------------------------------------------------
@@ -517,10 +518,12 @@ COUPLED
     maxLinearIter       5000;
     reusePreconditioner no;       // freeze the PC after the first build
     pcReuseInterval     1;        // 1 = rebuild the PC every outer iteration
+                                  // (8 by default on PETSc, see 2.7)
     petscOptions        "...";    // see 2.4 for the shipped default
 
     // ---- adaptive inner tolerance (Eisenstat-Walker) ---------------------
     adaptiveTolerance   no;       // no -> relTol above is used unchanged
+                                  // (yes by default on PETSc/AmgX, see 2.7)
     relTolMax           1e-1;     // loosest inner relative tolerance
     relTolMin           1e-8;     // tightest inner relative tolerance, and
                                   // the floor
@@ -553,12 +556,12 @@ backend**; only the active backend reads them.
 | Key | Type | Default | Meaning and when to change it |
 | --- | --- | --- | --- |
 | `nOuterIterations` | `label` | `100` | Cap on outer (Picard) iterations. Laminar cases converge in 12-30, from a 4,096-cell cavity to a 2.15M-cell duct alike; RANS cases need several hundred, so raise it to ~1000 for RANS. The run writes its final state and reports `COUPLED did NOT converge` when the cap is hit. |
-| `linearSolver` | `word` | `PETSc` in a parallel run, `SparseLU` in serial | Backend selection. `SparseLU` and `BiCGSTAB` are Eigen and **serial only** - requesting either in a parallel run is a fatal error. Requesting `PETSc` in a binary built without PETSc is a fatal error naming the fix. See section 3. |
+| `linearSolver` | `word` | `PETSc` in a parallel run or above 20,000 cells (when built with PETSc), else `SparseLU` | Backend selection. `SparseLU` and `BiCGSTAB` are Eigen and **serial only** - requesting either in a parallel run is a fatal error. Requesting `PETSc` in a binary built without PETSc is a fatal error naming the fix. See section 3. |
 | `pRefCell` | `label` | `0` | **Global** cell index (cell 0 lives on rank 0) whose continuity row becomes the identity row when the pressure level is not fixed by a boundary. Change it only to avoid pinning inside a degenerate cell. |
 | `pRefValue` | `scalar` | `0` | Value pinned at `pRefCell`. Used only when no `p` patch reports `fixesValue()`. |
 | `rhieChowFactor` | `scalar` | `1.0` | Multiplier on the Rhie-Chow coefficient `D_f = V/aP`. `1.0` is the natural coupled choice, since a coupled solve has no relaxation factor. Set it to a segregated reference run's momentum relaxation factor **only** when reproducing that reference exactly for verification - see section 8.3. |
-| `pseudoTransient` | `Switch` | `no` | Enable pseudo-transient continuation: adds `V/dtau` to the three momentum diagonals (and hence to `aP`, and hence to `D_f`). A relaxation device, not a time-accurate scheme. See section 4.3. |
-| `pseudoCo` | `scalar` | `200` | Target pseudo-Courant number setting the local step `dtau = pseudoCo*h/max(mag(U), 0.05*Uref)` with `h = cbrt(V)`. Lower is more damping. Has no effect unless `pseudoTransient` is on. |
+| `pseudoTransient` | `Switch` | `yes` for steady runs on PETSc or AmgX, else `no` (section 2.7) | Enable pseudo-transient continuation: adds `V/dtau` to the three momentum diagonals. It is left out of the Rhie-Chow coefficient `D_f`, so the converged answer does not depend on it. A relaxation device, not a time-accurate scheme. See section 4.3. |
+| `pseudoCo` | `scalar` | `10` (was `200`) | Target pseudo-Courant number setting the local step `dtau = pseudoCo*h/max(mag(U), 0.05*Uref)` with `h = cbrt(V)`. Lower is more damping. Has no effect unless `pseudoTransient` is on. |
 | `pseudoUref` | `scalar` | `0` | Reference velocity for the `0.05*Uref` floor. `0` means auto: the global maximum of `mag(U)` over internal cells and all boundary faces, recomputed each outer iteration. Set it explicitly when the starting field is zero everywhere except a small inlet, so that the floor is meaningful from the first iteration. |
 | `transient` | `Switch` | `no` | First-order implicit-Euler transient p-U: `V/dt` on the momentum diagonals and `U_old` on the right-hand side, one coupled solve per time step, driven by the `controlDict` time loop. Laminar only; `solveEnergy` and RAS stop the run at start-up. `pseudoTransient`/`pseudoCo` are ignored when it is on. See section 4.9. |
 | `tolerance` | `scalar` | Eigen `1e-10`, PETSc `1e-30` | Absolute linear-solver tolerance. Eigen: the `BiCGSTAB` iterative tolerance (unused by `SparseLU`, which is direct). PETSc: the `KSPSetTolerances` absolute tolerance, deliberately set unreachably tight so that `relTol` is what stops the inner solve. |
@@ -566,13 +569,13 @@ backend**; only the active backend reads them.
 | `dropTolerance` | `scalar` | `1e-4` | Eigen `IncompleteLUT` drop tolerance. `BiCGSTAB` path only. (Was `1e-5`; with `fillFactor 5` the preconditioner builds about 10x faster and the outer loop converges in the same number of iterations.) |
 | `fillFactor` | `label` | `5` | Eigen `IncompleteLUT` fill factor. `BiCGSTAB` path only. (Was `20`.) |
 | `relTol` | `scalar` | `1e-12` | PETSc relative KSP tolerance - **the tolerance that actually terminates the inner solve**. Tight by default because the outer loop is a Picard iteration started from a nonzero initial guess: a loose inner solve makes the linear update negligible and the outer loop plateaus. See section 4.2 for the regime table. Ignored when `adaptiveTolerance` is on, which computes the value per outer iteration instead (section 4.7). |
-| `adaptiveTolerance` | `Switch` | `no` | Compute the inner relative tolerance per outer iteration from an Eisenstat-Walker forcing term instead of holding `relTol` fixed - loose while the outer residual is large, tightening as it falls. **Off by default, and with it off nothing about the run changes**: no tolerance is pushed to the backend and no extra line is printed. The adaptive path also measures the inner residual against the initial residual of that solve rather than against `\|\|b\|\|`, so its numbers are not interchangeable with `relTol`'s. PETSc, AmgX and Eigen `BiCGSTAB` (measured against that solve's initial residual); `SparseLU` is direct and ignores it (section 4.7). |
+| `adaptiveTolerance` | `Switch` | `yes` on PETSc or AmgX, else `no` (section 2.7) | Compute the inner relative tolerance per outer iteration from an Eisenstat-Walker forcing term instead of holding `relTol` fixed - loose while the outer residual is large, tightening as it falls. With it off no tolerance is pushed to the backend and no extra line is printed. The adaptive path also measures the inner residual against the initial residual of that solve rather than against `\|\|b\|\|`, so its numbers are not interchangeable with `relTol`'s. PETSc, AmgX and Eigen `BiCGSTAB` (measured against that solve's initial residual); `SparseLU` is direct and ignores it (section 4.7). |
 | `relTolMax` | `scalar` | `1e-1` | Loosest inner relative tolerance the schedule may ask for, and the value used on the first outer iteration. Only read when `adaptiveTolerance` is on. |
 | `relTolMin` | `scalar` | `1e-8` | Tightest inner relative tolerance, i.e. the floor the schedule clamps to. Only read when `adaptiveTolerance` is on. Lower it towards `1e-12` if the outer loop stalls at a level the fixed-tolerance run passed through. A value above `relTolMax` is a fatal error at start-up rather than a silent clamp. |
 | `adaptiveGamma` | `scalar` | `0.9` | Eisenstat-Walker forcing parameter, the multiplier on the residual ratio. Lower means a tighter schedule throughout. Only read when `adaptiveTolerance` is on. |
 | `adaptiveAlpha` | `scalar` | `1.5` | Eisenstat-Walker exponent on the residual ratio. `1 < alpha <= 2` gives the superlinear tightening this is chosen for; `2` is the classic quadratic choice and tightens hardest. Only read when `adaptiveTolerance` is on. |
 | `reusePreconditioner` | `bool` | `no` | Freeze the PETSc preconditioner after its first build and keep it for the whole run (`KSPSetReusePreconditioner`). **Measured counterproductive** - see section 4.6. Present for experimentation, not for production. Takes precedence over `pcReuseInterval`, which is then ignored with a warning. |
-| `pcReuseInterval` | `label` | `1` | Rebuild the PETSc preconditioner on outer iterations `1, N+1, 2N+1, ...` and reuse it in between. `1` (the default) rebuilds every outer iteration, which is the historical behaviour and leaves the run unchanged. Unlike `reusePreconditioner` this is a *periodic refresh*, not a permanent freeze - the reuse flag is explicitly turned back off on a rebuild iteration. Must be `>= 1`; anything less is a fatal error. See section 4.7. |
+| `pcReuseInterval` | `label` | `8` when `linearSolver` is left to the default or set to PETSc and the key is absent (section 2.7); `1` in the backend itself | Rebuild the PETSc preconditioner on outer iterations `1, N+1, 2N+1, ...` and reuse it in between. `1` rebuilds every outer iteration. Unlike `reusePreconditioner` this is a *periodic refresh*, not a permanent freeze - the reuse flag is explicitly turned back off on a rebuild iteration. Must be `>= 1`; anything less is a fatal error. See section 4.7. |
 | `petscOptions` | `string` | the fieldsplit-Schur + hypre string in 2.4 | Free-form PETSc options string, inserted with `PetscOptionsInsertString` after `PetscInitialize`. Everything about the preconditioner and the Krylov method is set here; no rebuild is ever needed to change it. Also settable through the `PETSC_OPTIONS` environment variable. |
 | `solveEnergy` | `Switch` | `no` | Solve a temperature transport equation, segregated, after the coupled p-U solve of each outer iteration. **With it off nothing about the run changes**: `T` is not constructed, no `0/T` is read and no extra line is printed. With it on the case must provide `0/T`, a `solvers { T { ... } }` entry and `div(phi,T)` / `laplacian(alphaEff,T)` schemes; a missing `0/T` is a fatal error naming the switch. `T` is a **passive** scalar and never feeds back into momentum - see section 9. |
 | `Pr` | `scalar` | `0.71` | Laminar Prandtl number, used as `alphaEff = nu/Pr + nut/Prt`. Only read when `solveEnergy` is on. Must be positive. Air is 0.71, water at 20 C about 7. It lives here rather than in `constant/physicalProperties` because for a passive scalar it is a coefficient of the transport equation, not a property the viscosity model knows about - the same choice OpenFOAM's own `scalarTransport` function object makes with its `alphal`. |
@@ -615,29 +618,50 @@ Rules that bite:
 
 ### 2.4 The shipped `petscOptions` default
 
-Fieldsplit-Schur with hypre BoomerAMG on the Schur block - the first
-configuration measured to be both fast and robust on every tested topology:
+Fieldsplit-Schur with hypre BoomerAMG on the Schur block, in the form section
+3.6 measured on a 2.15M-cell duct: upper factorisation with the `a11` Schur
+approximation, flexible BiCGStab, and BoomerAMG settings for three dimensions.
 
 ```
--ksp_type fgmres
+-ksp_type fbcgs
 -pc_type fieldsplit -pc_fieldsplit_type schur
--pc_fieldsplit_schur_fact_type full
--pc_fieldsplit_schur_precondition selfp
+-pc_fieldsplit_schur_fact_type upper
+-pc_fieldsplit_schur_precondition a11
 -pc_fieldsplit_0_fields 0,1,2 -pc_fieldsplit_1_fields 3
 -fieldsplit_0_ksp_type preonly
 -fieldsplit_0_pc_type bjacobi -fieldsplit_0_sub_pc_type ilu
 -fieldsplit_1_ksp_type preonly
--fieldsplit_1_pc_type hypre
--fieldsplit_1_pc_hypre_type boomeramg
+-fieldsplit_1_pc_type hypre -fieldsplit_1_pc_hypre_type boomeramg
+-fieldsplit_1_pc_hypre_boomeramg_strong_threshold 0.5
+-fieldsplit_1_pc_hypre_boomeramg_coarsen_type HMIS
+-fieldsplit_1_pc_hypre_boomeramg_interp_type ext+i
+-fieldsplit_1_pc_hypre_boomeramg_P_max 4
+-fieldsplit_1_pc_hypre_boomeramg_truncfactor 0.3
+-fieldsplit_1_pc_hypre_boomeramg_agg_nl 1
+-fieldsplit_1_pc_hypre_boomeramg_relax_type_all SOR/Jacobi
 ```
+
+This replaced the earlier default (`fgmres`, `full` factorisation, `selfp`,
+BoomerAMG defaults), which is still the more robust string on extremely
+non-orthogonal meshes and is shown in the copy-paste example below. Measured
+with the same outer-loop settings:
+
+| Case | Earlier default | Current default |
+| --- | --- | --- |
+| 64k-cell lid-driven cube | 99 s | 9.0 s |
+| 64k-cell heated duct | 14.7 s | 3.6 s |
+| stripChannel, 2-D periodic | 12.8 s, 25 outer | 1.2 s, 36 outer (with the case-aware defaults of 2.7) |
+| finnedDuct | 12.6 s, 16 outer | 1.2 s, 22 outer (same) |
+| sheared duct, 51° / 72° non-orthogonality | 7.6 s / 8.3 s | 2.1 s / 3.6 s, same outer count |
+| sheared duct, 80° non-orthogonality | 259 outer, 24.1 s | 450 outer, 24.4 s |
 
 The `[u,v,w] / [p]` index sets come free from the block size of 4 that the
 solver declares on the matrix, because the unknowns are genuinely block-4
 interleaved. Nothing about the split is hard-coded, so any PETSc fieldsplit
 configuration is reachable from this string alone.
 
-Using it explicitly - and this is the copy-paste form for **any** options
-string in a case dictionary:
+The earlier default written out explicitly - and this is the copy-paste form
+for **any** options string in a case dictionary:
 
 ```c++
 COUPLED
@@ -671,9 +695,8 @@ The default requires a PETSc configured **with hypre**. A PETSc without it
 fails at the first solve with an unknown-`PCType` error; either rebuild PETSc
 with hypre or select one of the alternatives in section 3.4.
 
-It is a default chosen for robustness on small and two-dimensional cases, and
-on a three-dimensional mesh of about a million cells and up it is the wrong
-string: section 3.6 gives its replacement and what each part of that is worth.
+Section 3.6 explains what each part of the default is worth on a large
+three-dimensional case.
 
 ### 2.5 PETSc options that cannot go through `petscOptions`
 
@@ -701,6 +724,47 @@ dictionary string.
 
 ---
 
+### 2.7 Defaults chosen from the case
+
+Entries a case leaves out of `COUPLED` are chosen from the case at start-up,
+and the log names them, for example
+
+```
+COUPLED defaults chosen for this case (512000 cells): linearSolver PETSc; pseudoTransient yes; adaptiveTolerance yes; pcReuseInterval 8;
+```
+
+| Entry | Chosen when absent |
+| --- | --- |
+| `linearSolver` | `PETSc` if the binary has PETSc and the run is parallel or the mesh has more than 20,000 cells; else `SparseLU` |
+| `pseudoTransient` | `yes` for a steady run on PETSc or AmgX, at `pseudoCo 10` |
+| `adaptiveTolerance` | `yes` on PETSc or AmgX (`relTolMax 1e-1`, `relTolMin 1e-8`) |
+| `pcReuseInterval` | `8` on PETSc |
+
+An entry the case sets is never changed. `SparseLU` solves every outer
+iteration exactly and converges fastest without damping, so nothing else is
+chosen for it, and a small serial case runs as before. With an iterative
+backend the inner solve stops at the adaptive tolerance, and the outer
+iteration then needs pseudo-time damping on recirculating flow: a 64k-cell
+lid-driven cube stalls without it, takes 171 outer iterations at `pseudoCo 50`
+and 55 at `10`.
+
+A `COUPLED` dictionary that sets only `nOuterIterations`, the pressure
+reference and `residualControl`, on an idle i9-13900 (8 ranks unless noted):
+
+| Case | `foamRun` | Earlier hand-tuned recipe | Defaults |
+| --- | --- | --- | --- |
+| 512k-cell lid-driven cube | 1252 iterations, 219.3 s | 99 outer, 264.0 s | 68 outer, 62.3 s |
+| 512k-cell lid-driven cube, 1 rank | - | - | 67 outer, 117.5 s |
+| 512k-cell heated duct | 484 iterations, 113.1 s | 11 outer, 20.9 s | 26 outer, 32.5 s |
+| 512k-cell heated duct, 1 rank | - | 11 outer, 47.1 s | 24 outer, 66.1 s |
+
+The hand-tuned recipe is `pseudoCo 50`, `relTolMax 3e-2`, `pcReuseInterval 8`
+and the same PETSc options. The duct converges in fewer outer iterations with
+less damping; setting `pseudoCo 50` there recovers it, and a closed or
+recirculating case should keep `10`. No single fixed or adaptive `pseudoCo`
+measured was best for both: a step that grows as the residual falls took the
+64k cube from 53 to 75-119 outer iterations.
+
 ## 3. Choosing a linear solver and preconditioner
 
 ### 3.1 The backends
@@ -713,7 +777,8 @@ dictionary string.
 
 Requesting an Eigen backend in a parallel run is a fatal error, as is
 requesting `PETSc` from a binary built without it. The default already does the
-right thing: `SparseLU` in serial, `PETSc` in parallel.
+right thing: `PETSc` in parallel or above 20,000 cells, `SparseLU` otherwise
+(section 2.7).
 
 ### 3.2 Serial or MPI
 
@@ -862,8 +927,8 @@ Every one of these is a one-line dictionary change and none requires a rebuild.
 
 ### 3.6 Large three-dimensional cases
 
-The shipped default was chosen for robustness across every topology in the
-validation set, and that choice costs at scale. On a 2.15M-cell (8.6M-unknown)
+The shipped default (section 2.4) is now the preconditioner of this section;
+what follows is how it was arrived at, measured against the earlier default. On a 2.15M-cell (8.6M-unknown)
 interrupted-fin duct at ten ranks, the configuration tuned for that size
 converges in **203 s**, against 1112 s for the same case run with `a11` alone
 at a fixed `relTol 1e-6` - a factor of 5.5 - and against the segregated
@@ -884,10 +949,11 @@ here, which is by leverage.
    iteration, which costs **555 s per outer iteration** at 8.6 million unknowns
    against **98.7 s** for `a11`, a factor of 5.6; `a11` instead reuses the
    pressure block the assembly already builds. ASM/ILU sits between them at
-   112 s. Pair it with `-pc_fieldsplit_schur_fact_type upper`. On smaller or
-   highly non-orthogonal meshes `selfp` remains the more robust choice, which is
-   why it is still the shipped default ([doc/BENCHMARKS.md](BENCHMARKS.md)
-   section 9.1).
+   112 s. Pair it with `-pc_fieldsplit_schur_fact_type upper`. On extremely
+   non-orthogonal meshes `selfp` converges in fewer outer iterations (a duct
+   sheared to 80°: 259 against 450, the same wall time); at 51° and 72° the two
+   take the same count ([doc/BENCHMARKS.md](BENCHMARKS.md) section 9.1,
+   section 2.4).
 2. **Three-dimensional settings for the AMG on the Schur block**, which are the
    single largest lever in the tuned configuration: 556 s to 354 s on the full
    run. PETSc's BoomerAMG default `strong_threshold` is 0.25, a
@@ -911,11 +977,11 @@ The tuned configuration also runs pseudo-transient continuation at `pseudoCo
 50` and caps `maxLinearIter` at 500. Both are section 4 concerns rather than
 preconditioner ones, and neither is where the speed comes from.
 
-**None of this belongs on a small or two-dimensional case.** The shipped
-defaults remain the better choice there: `relTolMax 3e-2` is too loose for a
-case whose answer is judged on its sixth significant figure (section 4.7), and
-neither preconditioner reuse nor the three-dimensional AMG settings pay when
-the hierarchy is cheap to build in the first place.
+**On a small or two-dimensional case** the preconditioner is still the faster
+one (stripChannel 1.2 s against 12.8 s, section 2.4), but a small serial case
+is better off on `SparseLU`, which the defaults choose below 20,000 cells
+(section 2.7). `relTolMax 3e-2` is too loose for a case whose answer is judged
+on its sixth significant figure (section 4.7).
 
 ### 3.7 Monolithic block AMG: measured and rejected
 
@@ -1015,12 +1081,20 @@ h    = cbrt(V)
 dtau = pseudoCo * h / max(|U|, 0.05*Uref)
 ```
 
-and adds the matching `V/dtau * U_old` term to the right-hand side, so the
-converged answer is unchanged - it is a relaxation device, not a time-accurate
-scheme, and it is the coupled-solver analogue of under-relaxation.
+and adds the matching `V/dtau * U_old` term to the right-hand side. The term
+is left out of the Rhie-Chow coefficient `D_f = V/aP`, so the converged answer
+does not depend on `pseudoCo` - it is a relaxation device, not a time-accurate
+scheme, and it is the coupled-solver analogue of under-relaxation. (Before
+this, `V/dtau` was in `D_f` and moved the answer: stripChannel's pressure drop
+was 0.79304 at `pseudoCo 10` against 0.79285 undamped, unchanged by tighter
+residuals. stripChannelRAS, which sets `pseudoTransient yes`, moved by
+1.2e-5 relative with the fix.)
 
-- **Lower `pseudoCo` means more damping.** `200` is the shipped value and is
-  what the 483k-cell 3-D measurements use. External RANS (wind around
+- **Lower `pseudoCo` means more damping.** `10` is the default. On a
+  64k-cell lid-driven cube with PETSc, no damping stalls, `pseudoCo 50` takes
+  171 outer iterations and `10` takes 55, at a quarter of the time; a heated
+  duct takes 13 at `10` and 11 at `50`. The 483k-cell 3-D measurements below
+  used `200`. External RANS (wind around
   buildings) needs about `5`; section 4.8. Values around 50 are more damped and
   were measured to give lower momentum residuals at a fixed iteration cap on a
   RANS case, at the cost of more iterations to get there; `50` is also what the
@@ -1028,8 +1102,9 @@ scheme, and it is the coupled-solver analogue of under-relaxation.
 - **Turn it on when** the case is large and 3-D, when the inner tolerance is
   loosened, when the start-up transient is violent, or when residuals oscillate
   rather than decreasing.
-- **Leave it off for** small laminar 2-D cases, which converge in 12-25
-  iterations without it.
+- **Leave it off for** small laminar 2-D cases on `SparseLU`, which converge
+  in 12-25 iterations without it (stripChannel: 25 undamped, 35 at
+  `pseudoCo 10`). The default follows this: it is on only for PETSc and AmgX.
 - **The length scale is `V^(1/3)`**, which under-estimates the in-plane cell
   size on thin 2-D meshes - one more reason it is off by default.
 - **Set `pseudoUref` explicitly** when starting from a zero field with a small

@@ -253,14 +253,15 @@ COUPLED
     nOuterIterations    100;      // outer (Picard) iteration cap
 
     // SparseLU | BiCGSTAB (Eigen, serial) | PETSc (MPI and serial).
-    // Omit the key and the solver picks SparseLU in serial, PETSc under MPI.
+    // Omit the key and the solver picks PETSc under MPI or above 20,000
+    // cells, SparseLU otherwise (doc/USAGE.md 2.7).
     linearSolver        SparseLU;
 
     pRefCell            0;        // GLOBAL cell index; used only when no
     pRefValue           0;        // p patch reports fixesValue()
 
-    pseudoTransient     no;       // continuation; recommended for RANS and
-    pseudoCo            200;      // for large 3-D meshes
+    pseudoTransient     no;       // continuation; on by default with PETSc
+    pseudoCo            10;       // or AmgX (doc/USAGE.md 2.7)
 
     relTol              1e-12;    // PETSc relative KSP tolerance - the key
                                   // most likely to need changing; see below

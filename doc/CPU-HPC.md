@@ -98,7 +98,7 @@ The research and the baseline reorder the steps in the roadmap. New order, with 
 | --- | --- | --- | --- |
 | 1 | **4.5a Conjugate temperature through PETSc** (done, section 4) (BoomerAMG-preconditioned CG/BiCGStab), serial first | 98% of a conjugate iteration is the Eigen ILUT solve; PETSc is already a dependency | cht case: conjugate mode faster than `foamMultiRun` on one core, same answer to 1e-8 |
 | 2 | **4.5b Parallel conjugate assembly** (done, section 4) | The same solve then runs on N ranks; no patch pair has to stay on one processor (the ESI limit) | cht on 8 ranks faster than `foamMultiRun` on 8 |
-| 3 | **4.4 Case-aware defaults** | The cavity's 100 outer iterations; one recipe does not fit closed and through-flow cases | cavity converges in under 30 outer iterations with no hand tuning |
+| 3 | **4.4 Case-aware defaults** (done, section 4) | The cavity's 100 outer iterations; one recipe does not fit closed and through-flow cases | cavity converges in under 30 outer iterations with no hand tuning |
 | 4 | **4.3 CPU block AMG** (port of gpuAMG, FP32 cycle inside FP64 Krylov) | 56-95% of every iteration is the p-U solve, and its scaling is the cap | p-U solve 2x faster than the fieldsplit recipe on 1 and 8 ranks |
 | 5 | **4.6 Multi-region**, reading `foamMultiRun`'s layout | Builds on 4.5; monolithic is the consensus beyond two regions | a 3-region public case runs unchanged from `foamMultiRun`'s files |
 | 6 | **4.2 Assembly**, MPI + OpenMP | Only 5-8% today; worth it once the solves shrink | assembly under 3% of an iteration |
@@ -107,6 +107,50 @@ The research and the baseline reorder the steps in the roadmap. New order, with 
 Every step re-runs `bench_cpu.sh` and adds its rows here, so each claim stays measured.
 
 ## 4. Results by step
+
+### 4.4 Case-aware defaults
+
+`COUPLED` entries a case leaves out are now chosen from the case (USAGE 2.7): PETSc above 20,000
+cells or in parallel, and on an iterative backend pseudo-time damping at `pseudoCo 10`, the
+adaptive inner tolerance and preconditioner reuse every 8 outer iterations. The default
+`petscOptions` became the tuned large-case string (USAGE 2.4). Measured on an idle i9-13900 with
+a `COUPLED` dictionary holding only `nOuterIterations`, the pressure reference and
+`residualControl`, 8 ranks:
+
+| Case | `foamRun` | Earlier hand-tuned recipe | Defaults |
+| --- | ---: | ---: | ---: |
+| cavity, 512k | 219.3 s (1252 iterations) | 264.0 s (99 outer) | **62.3 s** (68 outer) |
+| duct-energy, 512k | 113.1 s (484 iterations) | **20.9 s** (11 outer) | 32.5 s (26 outer) |
+
+On one rank the cavity takes 117.5 s with the defaults, and the duct 66.1 s (47.1 s with the
+recipe). The baseline in section 2 put the coupled cavity slower than `foamRun`; it is now 3.5x
+faster, as is the duct.
+
+What was found on the way:
+
+- **The cavity was limited by damping, not by the linear solve.** On a 64k-cell cube the outer
+  iteration stalls with no pseudo-time damping and at `pseudoCo` 70 and above; it takes 171
+  outer iterations at 50, 86 at 30, 65 at 20, 55 at 10 and 64 at 5. The duct barely cares (11 at
+  50, 13 at 10, 20 at 5). `10` is the default.
+- **Pseudo-time damping changed the answer.** `V/dtau` was in the Rhie-Chow coefficient, so the
+  converged pressure drop depended on `pseudoCo` (stripChannel 0.79304 against 0.79285, unmoved
+  by tighter residuals). It is now left out of `D_f`; stripChannel, finnedDuct and heatedDuct on
+  PETSc match their direct-solve references to 4e-6, 3e-7 and 1e-7.
+- **The default PETSc options were the larger cost.** With damping fixed, the earlier default
+  (`full`, `selfp`, FGMRES, BoomerAMG defaults) took 99 s on the 64k cube against 9.0 s for the
+  tuned string, and 14.7 s against 3.6 s on the 64k duct. On sheared ducts it takes the same
+  outer count at 51° and 72° non-orthogonality (2-4x faster) and more at 80° (450 against 259,
+  the same wall time).
+- **Tried and dropped:** a pseudo-time step that grows as the residual falls (switched evolution
+  relaxation, with or without backing off when the residual rises) took the 64k cube from 53 to
+  75-119 outer iterations for at most one fewer on the duct; a partial Newton linearisation of
+  convection (a 3x3 `V grad(U)^T` block per cell) made the velocity block too hard for the
+  block-Jacobi ILU in the fieldsplit and the run diverged.
+
+The target was under 30 outer iterations on the cavity; it takes 67. With Picard linearisation
+the damping it needs sets that count, so the remaining lever is the cost of each iteration, which
+is step 4.3. The duct runs about 1.5x slower than its hand-tuned recipe, which used less damping
+(`pseudoCo 50`); USAGE 2.7 says so.
 
 ### 4.5a Conjugate temperature through PETSc
 

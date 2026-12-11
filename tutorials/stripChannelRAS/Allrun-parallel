@@ -146,6 +146,6 @@ runApp reconstructPar -latestTime
 runApp foamPostProcess -latestTime \
     -func "patchAverage(patch=inlet,fields=(p))"
 
-reportCase log.coupledSimpleFoam 140 0.7931016
+reportCase log.coupledSimpleFoam 140 0.79309189
 
 #------------------------------------------------------------------------------
