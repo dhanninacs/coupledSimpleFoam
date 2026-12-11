@@ -12,7 +12,7 @@
 #        SOLVER_BIN  directory holding the coupledSimpleFoam to test (default: the one on PATH)
 #        ONLY        run only these kinds, e.g. "cavity duct"
 #        OMP_NUM_THREADS  threads per rank (default 1)
-#        SKIP_CONJUGATE   set to skip coupledSimpleFoam's (serial) conjugate run
+#        SKIP_CONJUGATE   set to skip coupledSimpleFoam's conjugate runs
 #        CONJ_SOLVER      its conjugateSolver (default PETSc; Eigen or AmgX)
 #
 # The coupled runs use the tuned PETSc configuration of doc/BENCHMARKS.md 9.2 (tools/gpu-bench
@@ -114,13 +114,11 @@ if want cht; then
   n="$(cells "$base" fluid)+$(cells "$base" solid)"
   python3 "$W/cht_to_coupled.py" "$base" "$base.cpl" PETSc "${CONJ_SOLVER:-PETSc}" 200 >/dev/null
   timing "$base.cpl/system/fluid/fvSolution"
-  if [ -z "${SKIP_CONJUGATE:-}" ]; then
-    run "$base.cpl" 1 coupledSimpleFoam -region fluid; row cht "$n" coupled-conjugate 1 "$base.cpl"
-    rm -rf "$base.par"; cp -r "$base.cpl" "$base.par"
-    run "$base.par" 2 coupledSimpleFoam -region fluid
-    { echo -n "coupled-conjugate at 2 ranks: rc=$RC "; grep -m1 -A3 'FATAL' "$base.par/log.run" | tr -s ' \n' ' '; echo; } >> "$out/notes.txt"
-  fi
   for np in $nps; do
+    # the conjugate mode runs under -parallel with conjugateSolver PETSc
+    if [ -z "${SKIP_CONJUGATE:-}" ]; then
+      done_ cht coupled-conjugate "$np" || { run "$base.cpl" "$np" coupledSimpleFoam -region fluid; row cht "$n" coupled-conjugate "$np" "$base.cpl"; }
+    fi
     done_ cht foamMultiRun "$np" || { run "$base" "$np" foamMultiRun; row cht "$n" foamMultiRun "$np" "$base"; }
   done
 fi

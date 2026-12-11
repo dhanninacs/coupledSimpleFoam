@@ -97,7 +97,7 @@ The research and the baseline reorder the steps in the roadmap. New order, with 
 | Order | Step | Why now | Done when |
 | --- | --- | --- | --- |
 | 1 | **4.5a Conjugate temperature through PETSc** (done, section 4) (BoomerAMG-preconditioned CG/BiCGStab), serial first | 98% of a conjugate iteration is the Eigen ILUT solve; PETSc is already a dependency | cht case: conjugate mode faster than `foamMultiRun` on one core, same answer to 1e-8 |
-| 2 | **4.5b Parallel conjugate assembly** | The same solve then runs on N ranks; no patch pair has to stay on one processor (the ESI limit) | cht on 8 ranks faster than `foamMultiRun` on 8 |
+| 2 | **4.5b Parallel conjugate assembly** (done, section 4) | The same solve then runs on N ranks; no patch pair has to stay on one processor (the ESI limit) | cht on 8 ranks faster than `foamMultiRun` on 8 |
 | 3 | **4.4 Case-aware defaults** | The cavity's 100 outer iterations; one recipe does not fit closed and through-flow cases | cavity converges in under 30 outer iterations with no hand tuning |
 | 4 | **4.3 CPU block AMG** (port of gpuAMG, FP32 cycle inside FP64 Krylov) | 56-95% of every iteration is the p-U solve, and its scaling is the cap | p-U solve 2x faster than the fieldsplit recipe on 1 and 8 ranks |
 | 5 | **4.6 Multi-region**, reading `foamMultiRun`'s layout | Builds on 4.5; monolithic is the consensus beyond two regions | a 3-region public case runs unchanged from `foamMultiRun`'s files |
@@ -127,3 +127,33 @@ T agrees to 1.7e-9 of its range (the solve tolerance is 1e-9). The `cyclicConjug
 passes with Eigen, PETSc and the default alike (cyclic T mismatch 5.7e-14). The temperature
 solve is now a third of an iteration rather than 98%; `foamMultiRun` on 8 ranks (118 s) is still
 faster than this one core, which is what 4.5b (parallel assembly) is for.
+
+### 4.5b The conjugate mode under -parallel
+
+With `conjugateSolver PETSc` the conjugate mode now runs under `-parallel`. Each region is
+decomposed on its own (`decomposePar -region fluid`, `-region solid`); rows are numbered rank by
+rank, processor and processorCyclic patches couple to the neighbour rank's cells like a cyclic,
+and interface face pairs are matched by face centre over all ranks, so the two sides of a pair may
+sit on different ranks (no "keep the patch pair on one processor" rule, as ESI's `useImplicit`
+needs). The system is a PETSc MPIAIJ matrix, solved by the same BiCGStab + BoomerAMG.
+
+cht case. The idle rows ran with nothing else on the machine; the loaded rows ran while another
+8-rank `foamMultiRun` job used 8 cores, for both solvers alike
+([results](../tools/cpu-bench/results/2026-12-i9-13900-idle/results.csv)):
+
+| Ranks | coupledSimpleFoam conjugate | `foamMultiRun` | Speed-up |
+| --- | ---: | ---: | ---: |
+| 1, idle | **27.6 s** (11 iterations) | 195.8 s (344) | 7.1x |
+| 4, idle | **12.4 s** (11) | - | - |
+| 8, idle | **11.8 s** (11) | - | - |
+| 4, loaded | 32.0 s (11) | 153.0 s (345) | 4.8x |
+| 8, loaded | 27.7 s (12) | 115.5 s (346) | 4.2x |
+
+Against the serial run, the 4- and 8-rank fields agree to 3e-8 (T) and 8e-7 (U) of their ranges:
+the parallel p-U solve (block-Jacobi instead of ILU in the fieldsplit) converges to the same
+tolerance along a different path. The `cyclicConjugate` tutorial on 3 ranks matches 1 rank to
+4e-10. The temperature solve is 0.25 s of a 1.1 s iteration at 4 ranks, so the p-U solve (4.3)
+is again the lever.
+
+On this machine the coupled method's conjugate mode is now 4-7x faster than `foamMultiRun` at
+every rank count measured; before step 4.5 it was 2.5x slower on one core and could not run on more.

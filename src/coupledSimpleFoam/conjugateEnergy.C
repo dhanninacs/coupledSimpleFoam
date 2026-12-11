@@ -19,6 +19,8 @@
 #include "IOdictionary.H"
 #include "Residuals.H"
 #include "Pstream.H"
+#include "globalIndex.H"
+#include "processorFvPatch.H"
 
 #include <Eigen/Sparse>
 #include <Eigen/IterativeLinearSolvers>
@@ -42,7 +44,7 @@ namespace
                 << "Conjugate energy: patch " << patch.name() << " of region "
                 << patch.boundaryMesh().mesh().name() << " is a coupled patch of type "
                 << patch.type() << ". The conjugate temperature system couples "
-                << "conformal cyclic patches only (and runs serially)."
+                << "conformal cyclic patches and processor patches only."
                 << Foam::exit(Foam::FatalError);
         }
         return Foam::refCast<const Foam::cyclicFvPatch>(patch).nbrPatch().faceCells();
@@ -144,15 +146,17 @@ Foam::conjugateEnergy::conjugateEnergy
     solidCached_(false),
     amgx_(nullptr),
     petscInitHere_(false),
+    petscA_(nullptr),
     relTol_(coupledDict.lookupOrDefault<scalar>("conjugateRelTol", 0)),
     timing_(coupledDict.lookupOrDefault<bool>("timing", false)),
     tSetup_(0),
     tKrylov_(0)
 {
-    if (Pstream::parRun())
+    if (Pstream::parRun() && solverName_ != "PETSc")
     {
         FatalErrorInFunction
-            << "the conjugate energy solve is serial (one rank)"
+            << "conjugateSolver " << solverName_ << " is serial (one rank); "
+            << "under -parallel use conjugateSolver PETSc"
             << exit(FatalError);
     }
     if (solverName_ != "AmgX" && solverName_ != "Eigen" && solverName_ != "PETSc")
@@ -223,10 +227,15 @@ Foam::conjugateEnergy::conjugateEnergy
         offset_[s + 1] = n_;
         n_ += solids_[s].nCells();
     }
+    {
+        const globalIndex rows(n_);
+        rowStart_ = rows.offset(Pstream::myProcNo());
+        nGlobal_ = rows.size();
+    }
 
     matchInterfaces();
 
-    Info<< "Conjugate energy: " << n_ << " cells in one system, "
+    Info<< "Conjugate energy: " << nGlobal_ << " cells in one system, "
         << ifaces_.size() << " interface(s), rhoCp " << rhoCp_
         << ", solver " << solverName_ << nl << endl;
 }
@@ -234,6 +243,9 @@ Foam::conjugateEnergy::conjugateEnergy
 
 Foam::conjugateEnergy::~conjugateEnergy()
 {
+#ifdef HAVE_PETSC
+    petscMatDestroy();
+#endif
 #ifdef HAVE_PETSC
     if (petscInitHere_)
     {
@@ -260,6 +272,87 @@ Foam::conjugateEnergy::~conjugateEnergy()
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
+namespace
+{
+    // A per-face field of this rank's part of a patch, concatenated over all
+    // ranks in rank order (the field itself on one rank).
+    template<class Type>
+    Foam::Field<Type> allFaces(const Foam::Field<Type>& local)
+    {
+        using namespace Foam;
+        if (!Pstream::parRun())
+        {
+            return local;
+        }
+        List<Field<Type>> all(Pstream::nProcs());
+        all[Pstream::myProcNo()] = local;
+        Pstream::gatherList(all);
+        Pstream::scatterList(all);
+        label n = 0;
+        forAll(all, p) n += all[p].size();
+        Field<Type> out(n);
+        n = 0;
+        forAll(all, p)
+        {
+            forAll(all[p], i) out[n++] = all[p][i];
+        }
+        return out;
+    }
+
+    // The global row of every coupled patch face's partner cell: a cyclic's
+    // partner on this rank, or the neighbour rank's cell across a processor
+    // (or processorCyclic) patch.
+    std::vector<std::vector<int>> coupledPartnerRows
+    (
+        const Foam::fvMesh& mesh,
+        const Foam::label rowOffset
+    )
+    {
+        using namespace Foam;
+        std::vector<std::vector<int>> rows(mesh.boundary().size());
+        bool anyProc = false;
+        forAll(mesh.boundary(), pi)
+        {
+            if (isA<processorFvPatch>(mesh.boundary()[pi])) anyProc = true;
+        }
+        autoPtr<volScalarField> gid;
+        if (anyProc)
+        {
+            gid.reset
+            (
+                new volScalarField
+                (
+                    IOobject("conjugateRow", mesh.time().name(), mesh, IOobject::NO_READ, IOobject::NO_WRITE),
+                    mesh,
+                    dimensionedScalar(dimless, 0)
+                )
+            );
+            scalarField& g = gid->primitiveFieldRef();
+            forAll(g, i) g[i] = scalar(rowOffset + i);
+            gid->correctBoundaryConditions();
+        }
+        forAll(mesh.boundary(), pi)
+        {
+            const fvPatch& patch = mesh.boundary()[pi];
+            if (!patch.coupled()) continue;
+            std::vector<int>& r = rows[pi];
+            r.resize(patch.size());
+            if (isA<processorFvPatch>(patch))
+            {
+                const scalarField nbr(gid->boundaryField()[pi].patchNeighbourField());
+                forAll(nbr, i) r[i] = int(std::llround(nbr[i]));
+            }
+            else
+            {
+                const labelUList& nc = cyclicPartnerCells(patch);
+                forAll(nc, i) r[i] = int(rowOffset + nc[i]);
+            }
+        }
+        return rows;
+    }
+}
+
+
 void Foam::conjugateEnergy::matchInterfaces()
 {
     const word fluidName = fluid_.name();
@@ -280,9 +373,12 @@ void Foam::conjugateEnergy::matchInterfaces()
         {
             continue;  // this solid does not touch the fluid
         }
+        const fvPatch& pF = fluid_.boundary()[fp];
+        const fvPatch& pS = solids_[s].boundary()[sp];
 
-        const vectorField& cf = fluid_.boundary()[fp].Cf();
-        const vectorField& cs = solids_[s].boundary()[sp].Cf();
+        // Both sides over all ranks, in rank order
+        const vectorField cf(allFaces(vectorField(pF.Cf())));
+        const vectorField cs(allFaces(vectorField(pS.Cf())));
         if (cf.size() != cs.size())
         {
             FatalErrorInFunction
@@ -291,6 +387,16 @@ void Foam::conjugateEnergy::matchInterfaces()
                 << "; the conjugate solve needs a conformal interface"
                 << exit(FatalError);
         }
+        scalarField rowF(pF.size());
+        forAll(rowF, i) rowF[i] = scalar(rowStart_ + pF.faceCells()[i]);
+        scalarField rowS(pS.size());
+        forAll(rowS, i) rowS[i] = scalar(rowStart_ + offset_[s + 1] + pS.faceCells()[i]);
+        const scalarField gRowF(allFaces(rowF));
+        const scalarField gRowS(allFaces(rowS));
+        const scalarField gdS(allFaces(scalarField(pS.deltaCoeffs())));
+        const scalarField gMagSf(allFaces(scalarField(pF.magSf())));
+        const label startF = globalIndex(pF.size()).offset(Pstream::myProcNo());
+        const label startS = globalIndex(pS.size()).offset(Pstream::myProcNo());
 
         // Match by face centre: sort both sides lexicographically, pair in
         // order, and check every pair.
@@ -314,28 +420,52 @@ void Foam::conjugateEnergy::matchInterfaces()
         const std::vector<label> of = order(cf);
         const std::vector<label> os = order(cs);
 
-        const scalar span = mag(max(cf) - min(cf));
+        const scalar span = cf.size() ? mag(max(cf) - min(cf)) : 0;
+        const label np = cf.size();
         interface ifc;
         ifc.solid = s;
         ifc.fluidPatch = fp;
         ifc.solidPatch = sp;
-        ifc.fluidFace.setSize(cf.size());
-        ifc.solidFace.setSize(cs.size());
-        for (label i = 0; i < cf.size(); i++)
+        ifc.pairF.setSize(np);
+        ifc.pairS.setSize(np);
+        ifc.gidF.resize(np);
+        ifc.gidS.resize(np);
+        ifc.hS.setSize(np);
+        ifc.magSf.setSize(np);
+        DynamicList<label> fFace, fPair, sFace, sPair;
+        for (label k = 0; k < np; k++)
         {
-            ifc.fluidFace[i] = of[i];
-            ifc.solidFace[i] = os[i];
-            if (mag(cf[of[i]] - cs[os[i]]) > 1e-6*max(span, small))
+            ifc.pairF[k] = of[k];
+            ifc.pairS[k] = os[k];
+            if (mag(cf[of[k]] - cs[os[k]]) > 1e-6*max(span, small))
             {
                 FatalErrorInFunction
-                    << "interface faces do not match at " << cf[of[i]]
-                    << " / " << cs[os[i]]
-                    << "; the conjugate solve needs a conformal interface"
-                    << exit(FatalError);
+                    << "interface " << fluidName << "_to_" << solidName
+                    << ": face centres " << cf[of[k]] << " and " << cs[os[k]]
+                    << " do not match; the conjugate solve needs a conformal"
+                    << " interface" << exit(FatalError);
+            }
+            ifc.gidF[k] = int(std::llround(gRowF[of[k]]));
+            ifc.gidS[k] = int(std::llround(gRowS[os[k]]));
+            ifc.hS[k] = kappa_[s]*gdS[os[k]];
+            ifc.magSf[k] = gMagSf[of[k]];
+            if (of[k] >= startF && of[k] < startF + pF.size())
+            {
+                fFace.append(of[k] - startF);
+                fPair.append(k);
+            }
+            if (os[k] >= startS && os[k] < startS + pS.size())
+            {
+                sFace.append(os[k] - startS);
+                sPair.append(k);
             }
         }
-        Info<< "Conjugate interface " << fluidName << " <-> " << solidName
-            << ": " << cf.size() << " matched faces" << endl;
+        ifc.fluidFace.transfer(fFace);
+        ifc.fluidPair.transfer(fPair);
+        ifc.solidFace.transfer(sFace);
+        ifc.solidPair.transfer(sPair);
+        Info<< "Conjugate interface " << fluidName << "_to_" << solidName
+            << ": " << np << " face pairs" << endl;
         ifaces_.append(ifc);
     }
 }
@@ -352,36 +482,39 @@ void Foam::conjugateEnergy::buildPattern()
     segBegin_.assign(1, 0);
     segDistinct_.clear();
 
+    // rows are local, columns global (rowStart_ + local, or another rank's)
+    const int g0 = int(rowStart_);
     auto region = [&](const fvMesh& mesh, label off)
     {
         const label nc = mesh.nCells();
         for (label i = 0; i < nc; i++)
         {
-            rows.push_back(off + i); cols.push_back(off + i);
+            rows.push_back(off + i); cols.push_back(g0 + off + i);
         }
         endSegment(rows.size());
         const labelUList& l = mesh.lduAddr().lowerAddr();
         const labelUList& u = mesh.lduAddr().upperAddr();
         forAll(l, f)
         {
-            rows.push_back(off + l[f]); cols.push_back(off + u[f]);   // upper
+            rows.push_back(off + l[f]); cols.push_back(g0 + off + u[f]);   // upper
         }
         endSegment(rows.size());
         forAll(l, f)
         {
-            rows.push_back(off + u[f]); cols.push_back(off + l[f]);   // lower
+            rows.push_back(off + u[f]); cols.push_back(g0 + off + l[f]);   // lower
         }
         endSegment(rows.size());
-        // Cyclic patches: each face's cell coupled to its partner's cell.
+        // Coupled patches (cyclic, processor): each face's cell coupled to
+        // its partner's cell, here or on the neighbour rank.
+        const std::vector<std::vector<int>> partner = coupledPartnerRows(mesh, g0 + off);
         forAll(mesh.boundary(), pi)
         {
             const fvPatch& patch = mesh.boundary()[pi];
             if (!patch.coupled()) continue;
             const labelUList& fc = patch.faceCells();
-            const labelUList& nc = cyclicPartnerCells(patch);
             forAll(fc, i)
             {
-                rows.push_back(off + fc[i]); cols.push_back(off + nc[i]);
+                rows.push_back(off + fc[i]); cols.push_back(partner[pi][i]);
             }
             endSegment(rows.size());
         }
@@ -391,6 +524,8 @@ void Foam::conjugateEnergy::buildPattern()
     {
         region(solids_[s], offset_[s + 1]);
     }
+    // Interfaces: the fluid rows of the pairs whose fluid face is here, then
+    // the solid rows of those whose solid face is here
     for (const interface& ifc : ifaces_)
     {
         const labelUList& fcF = fluid_.boundary()[ifc.fluidPatch].faceCells();
@@ -399,11 +534,15 @@ void Foam::conjugateEnergy::buildPattern()
         forAll(ifc.fluidFace, i)
         {
             const int a = fcF[ifc.fluidFace[i]];
+            rows.push_back(a); cols.push_back(g0 + a);
+            rows.push_back(a); cols.push_back(ifc.gidS[ifc.fluidPair[i]]);
+        }
+        endSegment(rows.size());
+        forAll(ifc.solidFace, i)
+        {
             const int b = so + fcS[ifc.solidFace[i]];
-            rows.push_back(a); cols.push_back(a);
-            rows.push_back(a); cols.push_back(b);
-            rows.push_back(b); cols.push_back(b);
-            rows.push_back(b); cols.push_back(a);
+            rows.push_back(b); cols.push_back(g0 + b);
+            rows.push_back(b); cols.push_back(ifc.gidF[ifc.solidPair[i]]);
         }
         endSegment(rows.size());
     }
@@ -568,6 +707,22 @@ void Foam::conjugateEnergy::solidMatrix
             boundaryCoeffs.set(pi, new scalarField(pGamma*pT.gradientBoundaryCoeffs()));
         }
     }
+}
+
+
+Foam::tmp<Foam::scalarField> Foam::conjugateEnergy::interfaceHF
+(
+    const interface& ifc,
+    const volScalarField& alphaEff
+) const
+{
+    // rhoCp*alphaEff*deltaCoeff of every fluid interface face, all ranks
+    const fvPatch& pF = fluid_.boundary()[ifc.fluidPatch];
+    const scalarField& dF = pF.deltaCoeffs();
+    const scalarField& aF = alphaEff.boundaryField()[ifc.fluidPatch];
+    scalarField h(pF.size());
+    forAll(h, f) h[f] = rhoCp_*aF[f]*dF[f];
+    return tmp<scalarField>(new scalarField(allFaces(h)));
 }
 
 
@@ -782,28 +937,21 @@ void Foam::conjugateEnergy::assemble
     // Interfaces: series conductance between the two cells of each pair.
     for (const interface& ifc : ifaces_)
     {
-        const fvPatch& pF = fluid_.boundary()[ifc.fluidPatch];
-        const fvPatch& pS = solids_[ifc.solid].boundary()[ifc.solidPatch];
-        const scalarField& dF = pF.deltaCoeffs();
-        const scalarField& dS = pS.deltaCoeffs();
-        const scalarField& aF = alphaEff.boundaryField()[ifc.fluidPatch];
-        const scalarField& magSf = pF.magSf();
-        const scalar kS = kappa_[ifc.solid];
-        const labelList& ff = ifc.fluidFace;
-        const labelList& sf = ifc.solidFace;
-        const scalar rhoCp = rhoCp_;
-        // four contributions per face pair: G, -G, G, -G
+        const scalarField hF(interfaceHF(ifc, alphaEff));
+        auto G = [&](label pair)
+        {
+            return ifc.magSf[pair]/(1.0/hF[ifc.pairF[pair]] + 1.0/ifc.hS[pair]);
+        };
+        // two contributions per local face of each side: G, -G
         scatterSegment
         (
-            k, 4*ff.size(),
-            [&](label j)
-            {
-                const label i = j/4;
-                const scalar hF = rhoCp*aF[ff[i]]*dF[ff[i]];
-                const scalar hS = kS*dS[sf[i]];
-                const scalar G = magSf[ff[i]]/(1.0/hF + 1.0/hS);
-                return (j % 2) ? -G : G;
-            }
+            k, 2*ifc.fluidFace.size(),
+            [&](label j) { const scalar g = G(ifc.fluidPair[j/2]); return (j % 2) ? -g : g; }
+        );
+        scatterSegment
+        (
+            k, 2*ifc.solidFace.size(),
+            [&](label j) { const scalar g = G(ifc.solidPair[j/2]); return (j % 2) ? -g : g; }
         );
     }
 
@@ -841,6 +989,7 @@ void Foam::conjugateEnergy::cyclicCheck() const
             {
                 dmax = max(dmax, mag(a[i] - b[i]));
             }
+            reduce(dmax, maxOp<scalar>());
             Info<< "conjugate cyclic check: " << region << ' ' << p.name()
                 << " <-> " << mesh.boundary()[c.nbrPatchIndex()].name()
                 << ": max |T - T_nbr| = " << dmax << nl;
@@ -859,6 +1008,39 @@ void Foam::conjugateEnergy::residual(scalar& res, scalar& normFactor) const
 {
     // OpenFOAM's normalised residual (lduMatrix::solver::normFactor) of the
     // combined system at x_.
+#ifdef HAVE_PETSC
+    if (petscA_)
+    {
+        // Parallel: A x through the distributed Mat; the sums over all ranks
+        Mat A = static_cast<Mat>(petscA_);
+        std::vector<double> ax(n_, 0.0);
+        Vec xv, axv;
+        VecCreateMPIWithArray(PETSC_COMM_WORLD, 1, PetscInt(n_), PETSC_DECIDE, x_.data(), &xv);
+        VecCreateMPIWithArray(PETSC_COMM_WORLD, 1, PetscInt(n_), PETSC_DECIDE, ax.data(), &axv);
+        MatMult(A, xv, axv);
+        VecDestroy(&axv);
+        VecDestroy(&xv);
+        scalar xSum = 0.0;
+        for (label i = 0; i < n_; i++) xSum += x_[i];
+        reduce(xSum, sumOp<scalar>());
+        const scalar xRef = xSum/max(scalar(nGlobal_), 1.0);
+        scalar sumR = 0.0;
+        scalar sumN = 0.0;
+        for (label i = 0; i < n_; i++)
+        {
+            scalar rowSum = 0.0;
+            for (int q = rowPtr_[i]; q < rowPtr_[i + 1]; q++) rowSum += values_[q];
+            const scalar axRef = rowSum*xRef;
+            sumR += std::abs(rhs_[i] - ax[i]);
+            sumN += std::abs(ax[i] - axRef) + std::abs(rhs_[i] - axRef);
+        }
+        reduce(sumR, sumOp<scalar>());
+        reduce(sumN, sumOp<scalar>());
+        normFactor = sumN + small;
+        res = sumR/normFactor;
+        return;
+    }
+#endif
     scalar xRef = 0.0;
     for (label i = 0; i < n_; i++) xRef += x_[i];
     xRef /= max(scalar(n_), 1.0);
@@ -910,9 +1092,41 @@ namespace
 // preconditioned BiCGStab with hypre BoomerAMG, a fresh hierarchy every
 // outer iteration (the convection coefficients change).  Options prefixed
 // -conj_ in COUPLED/petscOptions (or PETSC_OPTIONS) override the defaults.
-Foam::label Foam::conjugateEnergy::solvePetsc(scalar initialResidual, scalar normFactor)
+void Foam::conjugateEnergy::petscMatCreate()
 {
-    const auto t0 = std::chrono::steady_clock::now();
+    petscMatDestroy();
+    petscEnsure();
+    // MPIAIJ from the local rows (global columns); PETSc copies the arrays.
+    static_assert(sizeof(PetscInt) == sizeof(int), "PETSc with 32-bit indices");
+    Mat A;
+    petscCheck
+    (
+        MatCreateMPIAIJWithArrays
+        (
+            PETSC_COMM_WORLD, PetscInt(n_), PetscInt(n_), PETSC_DETERMINE, PETSC_DETERMINE,
+            reinterpret_cast<const PetscInt*>(rowPtr_.data()),
+            reinterpret_cast<const PetscInt*>(colIdx_.data()),
+            reinterpret_cast<const PetscScalar*>(values_.data()), &A
+        ),
+        "MatCreateMPIAIJWithArrays"
+    );
+    petscA_ = A;
+}
+
+
+void Foam::conjugateEnergy::petscMatDestroy()
+{
+    if (petscA_)
+    {
+        Mat A = static_cast<Mat>(petscA_);
+        MatDestroy(&A);
+        petscA_ = nullptr;
+    }
+}
+
+
+void Foam::conjugateEnergy::petscEnsure()
+{
     PetscBool inited = PETSC_FALSE;
     PetscInitialized(&inited);
     if (!inited)
@@ -923,6 +1137,13 @@ Foam::label Foam::conjugateEnergy::solvePetsc(scalar initialResidual, scalar nor
         petscCheck(PetscInitializeNoArguments(), "initialize");
         petscInitHere_ = true;
     }
+}
+
+
+Foam::label Foam::conjugateEnergy::solvePetsc(scalar initialResidual, scalar normFactor)
+{
+    const auto t0 = std::chrono::steady_clock::now();
+    petscEnsure();
     petscDefault("-conj_ksp_type", "bcgs");
     petscDefault("-conj_pc_type", "hypre");
     petscDefault("-conj_pc_hypre_type", "boomeramg");
@@ -935,23 +1156,36 @@ Foam::label Foam::conjugateEnergy::solvePetsc(scalar initialResidual, scalar nor
     // PETSc keeps the arrays (no copy); they outlive the Mat, destroyed below.
     static_assert(sizeof(PetscInt) == sizeof(int), "PETSc with 32-bit indices");
     static_assert(sizeof(PetscScalar) == sizeof(double), "real double PETSc");
+    // Serial: a SeqAIJ on the CSR arrays themselves; parallel: the MPIAIJ
+    // petscMatCreate built for this outer iteration.
+    const bool par = petscA_ != nullptr;
+    const MPI_Comm comm = par ? PETSC_COMM_WORLD : PETSC_COMM_SELF;
     Mat A;
     Vec b, x;
     KSP ksp;
-    petscCheck
-    (
-        MatCreateSeqAIJWithArrays
+    if (par)
+    {
+        A = static_cast<Mat>(petscA_);
+        petscCheck(VecCreateMPIWithArray(comm, 1, PetscInt(n_), PETSC_DECIDE, rhs_.data(), &b), "VecCreate b");
+        petscCheck(VecCreateMPIWithArray(comm, 1, PetscInt(n_), PETSC_DECIDE, x_.data(), &x), "VecCreate x");
+    }
+    else
+    {
+        petscCheck
         (
-            PETSC_COMM_SELF, PetscInt(n_), PetscInt(n_),
-            reinterpret_cast<PetscInt*>(rowPtr_.data()),
-            reinterpret_cast<PetscInt*>(colIdx_.data()),
-            reinterpret_cast<PetscScalar*>(values_.data()), &A
-        ),
-        "MatCreateSeqAIJWithArrays"
-    );
-    petscCheck(VecCreateSeqWithArray(PETSC_COMM_SELF, 1, PetscInt(n_), rhs_.data(), &b), "VecCreate b");
-    petscCheck(VecCreateSeqWithArray(PETSC_COMM_SELF, 1, PetscInt(n_), x_.data(), &x), "VecCreate x");
-    petscCheck(KSPCreate(PETSC_COMM_SELF, &ksp), "KSPCreate");
+            MatCreateSeqAIJWithArrays
+            (
+                PETSC_COMM_SELF, PetscInt(n_), PetscInt(n_),
+                reinterpret_cast<PetscInt*>(rowPtr_.data()),
+                reinterpret_cast<PetscInt*>(colIdx_.data()),
+                reinterpret_cast<PetscScalar*>(values_.data()), &A
+            ),
+            "MatCreateSeqAIJWithArrays"
+        );
+        petscCheck(VecCreateSeqWithArray(comm, 1, PetscInt(n_), rhs_.data(), &b), "VecCreate b");
+        petscCheck(VecCreateSeqWithArray(comm, 1, PetscInt(n_), x_.data(), &x), "VecCreate x");
+    }
+    petscCheck(KSPCreate(comm, &ksp), "KSPCreate");
     KSPSetOptionsPrefix(ksp, "conj_");
     KSPSetOperators(ksp, A, A);
     KSPSetPCSide(ksp, PC_RIGHT);
@@ -961,7 +1195,7 @@ Foam::label Foam::conjugateEnergy::solvePetsc(scalar initialResidual, scalar nor
     // normFactor, so this absolute 2-norm target (with the Eigen path's 0.1
     // margin) meets conjugateTolerance; conjugateRelTol > 0 asks instead for
     // a fixed reduction per outer iteration.
-    const PetscReal atol = 0.1*tolerance_*normFactor/std::sqrt(scalar(n_));
+    const PetscReal atol = 0.1*tolerance_*normFactor/std::sqrt(scalar(nGlobal_));
     if (relTol_ > 0)
     {
         KSPSetTolerances(ksp, relTol_, atol, PETSC_DEFAULT, PetscInt(maxIter_));
@@ -992,7 +1226,7 @@ Foam::label Foam::conjugateEnergy::solvePetsc(scalar initialResidual, scalar nor
     KSPDestroy(&ksp);
     VecDestroy(&x);
     VecDestroy(&b);
-    MatDestroy(&A);
+    if (!par) MatDestroy(&A);
     return label(its);
 }
 #endif
@@ -1173,6 +1407,12 @@ void Foam::conjugateEnergy::solve
         #pragma omp parallel for schedule(static)
         for (label i = 0; i < ns; i++) x_[off + i] = Ts[i];
     }
+#ifdef HAVE_PETSC
+    if (Pstream::parRun())
+    {
+        petscMatCreate();
+    }
+#endif
     const double tScatter = lap();
 
     solverPerformance perf(solverName_ + "Conjugate", Tf_.name());
@@ -1194,6 +1434,9 @@ void Foam::conjugateEnergy::solve
         perf.finalResidual() = res1;
         perf.checkConvergence(tolerance_, 0);
     }
+#ifdef HAVE_PETSC
+    petscMatDestroy();
+#endif
     perf.print(Info);
     Residuals<scalar>::append(fluid_, perf);
 
@@ -1216,25 +1459,19 @@ void Foam::conjugateEnergy::solve
     {
         const fvPatch& pF = fluid_.boundary()[ifc.fluidPatch];
         const fvPatch& pS = solids_[ifc.solid].boundary()[ifc.solidPatch];
-        const labelUList& fcF = pF.faceCells();
-        const labelUList& fcS = pS.faceCells();
-        const scalarField& dF = pF.deltaCoeffs();
-        const scalarField& dS = pS.deltaCoeffs();
-        const scalarField& aF = alphaEff.boundaryField()[ifc.fluidPatch];
+        const scalarField hF(interfaceHF(ifc, alphaEff));
+        const scalarField Ta(allFaces(scalarField(Tf_.primitiveField(), pF.faceCells())));
+        const scalarField Tb(allFaces(scalarField(Ts_[ifc.solid].primitiveField(), pS.faceCells())));
+        auto Tw = [&](label k)
+        {
+            const scalar h1 = hF[ifc.pairF[k]];
+            const scalar h2 = ifc.hS[k];
+            return (h1*Ta[ifc.pairF[k]] + h2*Tb[ifc.pairS[k]])/(h1 + h2);
+        };
         scalarField tF(pF.size(), 0.0);
         scalarField tS(pS.size(), 0.0);
-        forAll(ifc.fluidFace, i)
-        {
-            const label f = ifc.fluidFace[i];
-            const label g = ifc.solidFace[i];
-            const scalar hF = rhoCp_*aF[f]*dF[f];
-            const scalar hS = kappa_[ifc.solid]*dS[g];
-            const scalar Ta = Tf_[fcF[f]];
-            const scalar Tb = Ts_[ifc.solid][fcS[g]];
-            const scalar Tw = (hF*Ta + hS*Tb)/(hF + hS);
-            tF[f] = Tw;
-            tS[g] = Tw;
-        }
+        forAll(ifc.fluidFace, i) tF[ifc.fluidFace[i]] = Tw(ifc.fluidPair[i]);
+        forAll(ifc.solidFace, i) tS[ifc.solidFace[i]] = Tw(ifc.solidPair[i]);
         Tf_.boundaryFieldRef()[ifc.fluidPatch] == tF;
         Ts_[ifc.solid].boundaryFieldRef()[ifc.solidPatch] == tS;
     }

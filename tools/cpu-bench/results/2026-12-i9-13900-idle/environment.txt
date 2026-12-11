@@ -1,0 +1,5 @@
+host: 24 cores, 13th Gen Intel(R) Core(TM) i9-13900
+load before: 2.69 2.59 5.31
+coupledSimpleFoam: /home/csdhan/csf-p4bin/bin/coupledSimpleFoam, OMP_NUM_THREADS=1
+date: 2026-12-12T02:42:05+11:00
+load after: 15.54 10.87 7.79

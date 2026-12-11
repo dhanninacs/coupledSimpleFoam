@@ -1,0 +1,7 @@
+case,cells,solver,np,wall_s,outer,converged,s_per_outer,sections
+cht,262144+327680,coupled-conjugate,1,27.6,11,yes,2.509,energy+rest=1.106 operators=0.096 assembly=0.052 residuals=0.086 tolerance=0.000 solve+residuals=1.105 flux=0.005 continuity=0.002 turbulence=0.000
+cht,262144+327680,foamMultiRun,1,195.8,344,yes,0.569,
+cht,262144+327680,coupled-conjugate,4,32.0,11,yes,2.909,energy+rest=1.202 operators=0.111 assembly=0.038 residuals=0.112 tolerance=0.000 solve+residuals=1.377 flux=0.009 continuity=0.002 turbulence=0.000
+cht,262144+327680,foamMultiRun,4,153.0,345,yes,0.443,
+cht,262144+327680,coupled-conjugate,8,27.7,12,yes,2.308,energy+rest=0.836 operators=0.084 assembly=0.032 residuals=0.079 tolerance=0.000 solve+residuals=1.217 flux=0.007 continuity=0.001 turbulence=0.000
+cht,262144+327680,foamMultiRun,8,115.5,346,yes,0.334,

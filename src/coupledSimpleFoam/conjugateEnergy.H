@@ -18,7 +18,8 @@ Description
             Pr              0.7;
             solidRegions    (solid);      // regions from splitMeshRegions
             rhoCp           1;            // fluid rho*Cp [J/m^3/K]
-            conjugateSolver AmgX;         // AmgX (GPU) or Eigen (CPU)
+            conjugateSolver PETSc;        // PETSc (CPU, also -parallel),
+                                          // Eigen (CPU) or AmgX (GPU)
             conjugateTolerance 1e-10;     // OpenFOAM-normalised residual
             conjugateMaxIter   1000;
         }
@@ -36,7 +37,10 @@ Description
     to.  After the solve the interface patches (fixedValue in the case) are
     set to the interface temperature, so post-processing sees it.
 
-    Serial only (one rank), conformal interfaces only (every face matched).
+    Runs on one rank with any conjugateSolver, and under -parallel with
+    conjugateSolver PETSc: rows are numbered rank by rank, processor patches
+    couple to the neighbour rank's cells, and interface face pairs are
+    matched over all ranks.  Conformal interfaces only (every face matched).
 
 \*---------------------------------------------------------------------------*/
 
@@ -64,9 +68,22 @@ class conjugateEnergy
         label solid;
         label fluidPatch;
         label solidPatch;
-        //- Matched faces: fluidFace[i] (in the fluid patch) <-> solidFace[i]
+        //- Face pairs k, matched by face centre over all ranks: the fluid
+        //  and solid face of pair k in the rank-ordered concatenation of
+        //  the patch's faces, the global rows of their cells, and the
+        //  constant solid conductance kappa*deltaCoeff and face area
+        labelList pairF;
+        labelList pairS;
+        std::vector<int> gidF;
+        std::vector<int> gidS;
+        scalarField hS;
+        scalarField magSf;
+        //- The pairs whose fluid (solid) face is on this rank: the local
+        //  patch face and the pair
         labelList fluidFace;
+        labelList fluidPair;
         labelList solidFace;
+        labelList solidPair;
     };
 
     fvMesh& fluid_;
@@ -83,9 +100,14 @@ class conjugateEnergy
     scalarList kappa_;
     List<interface> ifaces_;
 
-    //- Row offset of each region (0 = fluid, 1.. = solids) and the total
+    //- Row offset of each region (0 = fluid, 1.. = solids) and the total,
+    //  on this rank
     labelList offset_;
     label n_;
+    //- First global row of this rank, and the global row count (parallel:
+    //  rows are numbered rank by rank; serial: 0 and n_)
+    label rowStart_;
+    label nGlobal_;
 
     //- CSR pattern of the combined system and, for every contribution in
     //  assembly order, its slot in the value array
@@ -125,9 +147,17 @@ class conjugateEnergy
     //- PETSc was initialised by this object (conjugateSolver PETSc) and is
     //  finalised by its destructor
     bool petscInitHere_;
+    //- Parallel runs: the combined matrix as a PETSc MPIAIJ Mat for the
+    //  current outer iteration (residual and solve)
+    mutable void* petscA_;
+#ifdef HAVE_PETSC
+    void petscMatCreate();
+    void petscMatDestroy();
+#endif
 #ifdef HAVE_PETSC
     //- conjugateSolver PETSc: BiCGStab + BoomerAMG on one rank
     label solvePetsc(scalar initialResidual, scalar normFactor);
+    void petscEnsure();
 #endif
 
     //- COUPLED/conjugateRelTol: fixed AmgX reduction per outer iteration
@@ -141,6 +171,9 @@ class conjugateEnergy
     scalar tKrylov_;
 
     void matchInterfaces();
+    //- rhoCp*alphaEff*deltaCoeff of the fluid side of every pair's face,
+    //  indexed like interface::pairF (all ranks)
+    tmp<scalarField> interfaceHF(const interface& ifc, const volScalarField& alphaEff) const;
     void buildPattern();
     //- Mark the end of a contribution segment (buildPattern)
     void endSegment(const size_t nContrib);
