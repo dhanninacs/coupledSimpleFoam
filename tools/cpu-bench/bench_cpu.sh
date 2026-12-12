@@ -14,6 +14,8 @@
 #        OMP_NUM_THREADS  threads per rank (default 1)
 #        SKIP_CONJUGATE   set to skip coupledSimpleFoam's conjugate runs
 #        CONJ_SOLVER      its conjugateSolver (default PETSc; Eigen or AmgX)
+#        MPI_LAUNCH       the launcher, followed by the rank count (default "mpirun --bind-to core -np";
+#                         on SLURM "srun --cpu-bind=cores -n")
 #
 # The coupled runs use the tuned PETSc configuration of doc/BENCHMARKS.md 9.2 (tools/gpu-bench
 # writes it) with `timing yes`. Each row records the wall time, outer iterations, whether
@@ -52,7 +54,7 @@ run() {
       else
         decomposePar -force > log.decomposePar 2>&1 || { echo "0 3" > wall.txt; exit 0; }
       fi
-      s=$(date +%s.%N); mpirun --bind-to core -np "$np" "$@" -parallel > log.run 2>&1; rc=$?; e=$(date +%s.%N)
+      s=$(date +%s.%N); ${MPI_LAUNCH:-mpirun --bind-to core -np} "$np" "$@" -parallel > log.run 2>&1; rc=$?; e=$(date +%s.%N)
     else
       s=$(date +%s.%N); "$@" > log.run 2>&1; rc=$?; e=$(date +%s.%N)
     fi

@@ -102,7 +102,7 @@ The research and the baseline reorder the steps in the roadmap. New order, with 
 | 4 | **4.3 CPU block AMG** (done, section 4) (port of gpuAMG, FP32 cycle inside FP64 Krylov) | 56-95% of every iteration is the p-U solve, and its scaling is the cap | p-U solve 2x faster than the fieldsplit recipe on 1 and 8 ranks |
 | 5 | **4.6 Multi-region** (done, section 4), reading `foamMultiRun`'s layout | Builds on 4.5; monolithic is the consensus beyond two regions | a 3-region public case runs unchanged from `foamMultiRun`'s files |
 | 6 | **4.2 Assembly**, MPI + OpenMP (done, section 4; the 3% target not met) | Only 5-8% today; worth it once the solves shrink | assembly under 3% of an iteration |
-| 7 | **4.7 Small cases** (done, section 4), **4.8 cluster recipes** and a multi-node scaling run | Needs a cluster; the single-node baseline above is the reference | 1-4 node table in this file |
+| 7 | **4.7 Small cases** (done, section 4), **4.8 cluster recipes** (done, [CLUSTER.md](CLUSTER.md)) and a multi-node scaling run (not done) | Needs a cluster; the single-node baseline above is the reference | 1-4 node table in this file |
 
 Every step re-runs `bench_cpu.sh` and adds its rows here, so each claim stays measured.
 
@@ -160,9 +160,11 @@ relative, the new values now being the tutorials' parallel references;
 sheared ducts up to 80 degrees non-orthogonality converge in the same or fewer
 outer iterations, 1.4-1.8x faster.
 
-Not covered: FoamWin's Windows build of coupledSimpleFoam has no PETSc, so it
-keeps Eigen; and the dense global coarse system limits the parallel path to
-about 64 ranks until step 4.8 replaces it with a distributed coarse solve.
+Not covered: the dense global coarse system, factored on every rank, limits
+the parallel path to about 64 ranks. A distributed coarse solve is still to
+do; it needs the multi-node run of step 4.8 to measure (section 4.8). (This
+note also said FoamWin's Windows build has no PETSc: its `bin/msmpi` build has
+PETSc and hypre over MS-MPI; see [CLUSTER.md](CLUSTER.md) section 2.4.)
 
 ### 4.4 Case-aware defaults
 
@@ -464,3 +466,21 @@ iterations in brackets:
   coupledSimpleFoam on one core even at 13,824 cells; below that, start-up (about 0.5 s) and each
   solve's fixed cost dominate.
 
+### 4.8 Cluster recipes
+
+[CLUSTER.md](CLUSTER.md) covers building PETSc with hypre (Ubuntu packages, Spack), matching the
+MPI of OpenFOAM, PETSc and the launcher, a SLURM job script (`tools/hpc/coupledSimpleFoam.slurm`),
+rank and thread placement, and FoamWin's MS-MPI build. A CI workflow builds against the
+Foundation's package and runs cavity serially and stripChannel on 4 MPI ranks on every pull
+request.
+
+**The OpenMP thread default.** With `OMP_NUM_THREADS` unset, every rank used to start a thread
+per hardware thread of the node. stripChannel's `Allrun-parallel` on 4 ranks took 414.1 s,
+against 3.0 s with `OMP_NUM_THREADS=1`, with an unrelated 8-rank job on the machine. Each rank
+now takes its share of the node's processors (all of its own if the launcher bound it to
+several), at most one per 10,000 cells; the same run takes 2.7 s, with the same 36 iterations
+and pressure drop. A set `OMP_NUM_THREADS` is used as given.
+
+**Not done: the multi-node run.** The 1-4 node table of the 2.15M-cell duct needs a cluster;
+CLUSTER.md section 6 gives the commands. Until then the scaling past one node, the MPI
+interconnect's effect, and the ~64-rank limit of the dense coarse solve are unmeasured.

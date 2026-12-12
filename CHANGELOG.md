@@ -6,7 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- `doc/CLUSTER.md`: building with PETSc and hypre (Ubuntu packages, Spack), matching the MPI of
+  OpenFOAM, PETSc and the launcher, a SLURM job script (`tools/hpc/coupledSimpleFoam.slurm`),
+  rank and thread placement, and FoamWin's MS-MPI build.
+- A GitHub Actions workflow builds against OpenFOAM 14 and PETSc on every pull request and runs
+  cavity serially and stripChannel on 4 MPI ranks against their reference values.
+- `tools/cpu-bench/bench_cpu.sh` takes its MPI launcher from `MPI_LAUNCH` (for `srun`).
+
 ### Changed
+
+- With `OMP_NUM_THREADS` unset, each rank now starts its share of the node's processors (all of
+  the ones it is bound to), at most one thread per 10,000 cells, instead of a thread per hardware
+  thread of the node. Four ranks of stripChannel took 414 s instead of 3 s when another job
+  shared the machine; they now take 2.7 s. The log's `OpenMP:` line says what was chosen.
 
 - A serial run picks the SparseLU direct solver only on meshes of at most 1,000 cells in 2-D
   and 500 in 3-D (was 20,000), and PETSc above that. The direct solve's fill-in grows so fast in

@@ -1,0 +1,68 @@
+# Build coupledSimpleFoam against the Foundation's OpenFOAM 14 package with PETSc (Ubuntu's
+# petsc-dev, hypre included) and run two tutorials as regression tests: cavity in serial and
+# stripChannel under `mpirun -parallel` on 4 ranks, each checked against its reference values.
+# OMP_NUM_THREADS is left unset, so the parallel run also checks the per-rank thread default.
+name: Linux build and tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # a runner may count fewer MPI slots than the 4 ranks the tutorial uses
+      OMPI_MCA_rmaps_base_oversubscribe: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenFOAM 14, PETSc and Eigen
+        run: |
+          sudo sh -c "wget -qO - https://dl.openfoam.org/gpg.key > /etc/apt/trusted.gpg.d/openfoam.asc"
+          echo "deb [arch=amd64] http://dl.openfoam.org/ubuntu $(lsb_release -cs) main dev" \
+            | sudo tee /etc/apt/sources.list.d/openfoam.list
+          sudo apt-get update -q
+          sudo apt-get install -y -q openfoam14 petsc-dev libeigen3-dev pkg-config
+
+      - name: Build
+        shell: bash
+        run: |
+          set +u; . /opt/openfoam14/etc/bashrc; set -u
+          ./Allwmake 2>&1 | tee build.log
+          grep -q "PETSc backend    : enabled" build.log
+          test -x "$FOAM_USER_APPBIN/coupledSimpleFoam"
+
+      - name: cavity (serial)
+        shell: bash
+        run: |
+          set +u; . /opt/openfoam14/etc/bashrc; set -u
+          sh tutorials/cavity/Allrun | tee cavity.log
+          grep -q "Outer iterations to convergence : 12 " cavity.log
+
+      - name: stripChannel (4 MPI ranks, PETSc)
+        shell: bash
+        run: |
+          set +u; . /opt/openfoam14/etc/bashrc; set -u
+          sh tutorials/stripChannel/Allrun-parallel | tee strip.log
+          grep -a "OpenMP:" tutorials/stripChannel/log.coupledSimpleFoam
+          # the pressure drop to 1e-5 of the reference 0.79284829; the outer iteration count
+          # may differ by one between MPI layouts
+          dp=$(sed -n 's/.*pressure drop *: *\([0-9.eE+-]*\).*/\1/p' strip.log)
+          awk -v d="$dp" 'BEGIN { r = 0.79284829; e = (d - r)/r; if (e < 0) e = -e;
+                                  print "pressure drop", d, "relative error", e; exit !(e < 1e-5) }'
+
+      - name: Logs
+        if: failure()
+        run: |
+          tail -n 60 tutorials/*/log.coupledSimpleFoam || true

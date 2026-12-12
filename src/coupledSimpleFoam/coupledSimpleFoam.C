@@ -139,6 +139,12 @@ Description
 #include "uniformDimensionedFields.H"
 #include "amgxCommon.H"
 #include <cstdlib>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#ifdef __linux__
+#include <unistd.h>
+#endif
 
 using namespace Foam;
 
@@ -167,6 +173,81 @@ struct fluidFlowResult
 };
 
 
+//- The OpenMP threads of each rank when OMP_NUM_THREADS is not set.  The
+//  OpenMP default is a thread per hardware thread in every rank, so N ranks
+//  on a node start N times too many threads, and threads that spin while
+//  they wait then compete for the cores: stripChannel on 4 ranks took 414 s
+//  instead of 3 s with another job on the machine.  The default here is the
+//  processors this rank may use (its affinity mask, so a rank bound to one
+//  core gets one thread) shared among the ranks on the node, and no more
+//  than one thread per minCellsPerThread cells of the rank's mesh, below
+//  which the threads cost more than they save.  OMP_NUM_THREADS, when set,
+//  is left alone.
+void setThreads(const label nCells)
+{
+    #ifdef _OPENMP
+    static bool done = false;
+    if (done)
+    {
+        return;
+    }
+    done = true;
+    if (std::getenv("OMP_NUM_THREADS"))
+    {
+        Info<< "OpenMP: " << omp_get_max_threads()
+            << " threads per rank (OMP_NUM_THREADS)" << nl << endl;
+        return;
+    }
+    // ranks on this node, from the MPI launcher (OpenMPI, MPICH/Hydra,
+    // MVAPICH2, Intel MPI) or SLURM; a parallel run without any of them is
+    // taken to be on one node
+    label local = 1;
+    if (Pstream::parRun())
+    {
+        local = Pstream::nProcs();
+        for
+        (
+            const char* v :
+            {
+                "OMPI_COMM_WORLD_LOCAL_SIZE", "MPI_LOCALNRANKS",
+                "MV2_COMM_WORLD_LOCAL_SIZE", "PMI_LOCAL_SIZE",
+                "SLURM_NTASKS_PER_NODE"
+            }
+        )
+        {
+            const char* e = std::getenv(v);
+            if (e && std::atoi(e) > 0)
+            {
+                local = std::atoi(e);
+                break;
+            }
+        }
+    }
+    const label minCellsPerThread = 10000;
+    // a rank the launcher bound to some of the node's processors (srun
+    // --cpus-per-task, mpirun --map-by slot:PE=N) owns all of them
+    const label avail = omp_get_num_procs();
+    bool bound = false;
+    #ifdef __linux__
+    bound = avail < label(sysconf(_SC_NPROCESSORS_ONLN));
+    #endif
+    const label byProcs = bound ? avail : max(label(1), avail/local);
+    const label byCells = max(label(1), nCells/minCellsPerThread);
+    const label n = min(byProcs, byCells);
+    omp_set_num_threads(n);
+    Info<< "OpenMP: " << n << " threads per rank (OMP_NUM_THREADS unset: "
+        << avail
+        << (
+               bound
+             ? std::string(" processors bound to this rank, ")
+             : " processors for " + std::to_string(local) + " rank(s) on this node, "
+           ).c_str()
+        << nCells << " cells, at most one thread per " << minCellsPerThread
+        << ")" << nl << endl;
+    #endif
+}
+
+
 //- The whole solve of one fluid region (with its solids, when
 //  COUPLED/solidRegions names them).  flowOnly: one of several fluid regions,
 //  flow only, written at flowOnly->finalTime.
@@ -179,6 +260,8 @@ void solveRegion
     fluidFlowResult* flowOnly
 )
 {
+    setThreads(mesh.nCells());
+
     // ------------------------------------------------------------ controls
     // Read before the fields, because COUPLED/solveEnergy decides whether the
     // temperature field is constructed at all.
