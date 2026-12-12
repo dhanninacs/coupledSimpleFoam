@@ -134,6 +134,7 @@ Description
 #include "dlLibraryTable.H"
 #include "fvCellZone.H"
 #include "coupledLinearSystem.H"
+#include "petscCoupledSolver.H"
 #include "conjugateEnergy.H"
 #include "multiRegionCase.H"
 #include "uniformDimensionedFields.H"
@@ -2367,6 +2368,20 @@ void solveMultiFluid
     Foam::multiRegionCase& multiRegion
 )
 {
+#ifdef HAVE_PETSC
+    // PETSc stays up until every fluid's solver and the temperature system
+    // are gone (declared first, so destroyed last).  On one rank PETSc starts
+    // MPI itself, and the first fluid's solver finalised both when it was
+    // destroyed: the second fluid's solve then stopped at "Attempting to use
+    // an MPI routine after finalizing MPI" (FoamWin win.18, bin/msmpi).
+    struct petscScope
+    {
+        const bool own;
+        petscScope() : own(petscHold()) {}
+        ~petscScope() { petscRelease(own); }
+    } petscKeep;
+#endif
+
     const wordList names(multiRegion.fluids);
     const label nF = names.size();
 

@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- A `foamMultiRun` case with several fluid regions run on one rank with the
+  PETSc build (FoamWin's `bin/msmpi`) stopped in the second fluid's solve at
+  "Attempting to use an MPI routine after finalizing MPI": the first fluid's
+  solver finalised PETSc, and with it the MPI PETSc had started. PETSc is now
+  held for the whole multi-fluid solve. Parallel runs were not affected.
+
 ### Added
 
 - Transient mode (`COUPLED { transient yes; }`) now takes the `backward` scheme as well as

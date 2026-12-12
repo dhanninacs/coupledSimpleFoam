@@ -176,6 +176,13 @@ public:
 };
 
 
+//- Start PETSc if nothing has yet; true if this call started it.  A driver
+//  that holds several PETSc users (fluid regions and the temperature system)
+//  calls it first and petscRelease(own) after they are all gone, so none of
+//  them finalises PETSc under another.
+bool petscHold();
+void petscRelease(const bool own);
+
 } // End namespace Foam
 
 #endif // HAVE_PETSC
