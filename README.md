@@ -137,8 +137,9 @@ than `kEpsilon` and
 `kOmegaSST`, and the Eigen `BiCGSTAB` backend on the shipped tutorials. Heat
 transfer is available (`solveEnergy`) but only as a **passive scalar**: no
 buoyancy, constant properties, and the laminar case alone is validated. There
-is no multiphase, no MRF, and no transient mode — the solver is steady-state
-by construction. Momentum `fvModels` (porous zones, sources) and
+is no multiphase and no MRF. An optional transient mode (Euler or backward,
+outer correctors, turbulence and energy) runs single-fluid cases
+([doc/USAGE.md](doc/USAGE.md) 4.9); the default is steady. Momentum `fvModels` (porous zones, sources) and
 `fvConstraints` are applied as `foamRun` applies them
 ([doc/USAGE.md](doc/USAGE.md) 1.6).
 
@@ -325,7 +326,7 @@ selection procedure and the full limitation list are in
 | [`doc/DEVELOPMENT.md`](doc/DEVELOPMENT.md) | Code layout, the OpenFOAM 14 API notes the implementation depends on, and how to add a backend |
 | [`doc/REFERENCES.md`](doc/REFERENCES.md) | Literature and software references |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Build, test and pull-request conventions |
-| [`tutorials/`](tutorials/) | Nine self-contained cases: `cavity` (laminar, pressure pinning), `stripChannel` (2-D interrupted-fin channel, the primary regression case), `finnedDuct` (3-D duct with a fin and symmetry planes), `stripChannelRAS` (the RANS demonstration), `heatedDuct` (heat transfer, and the Nu = 7.54 physics gate), `porousBlockage` (`fvModels`/`fvConstraints`), `functionObjects` (runtime function objects and residuals), `cyclicConjugate` (cyclic patches in the conjugate temperature system), `foamMultiRunHeatedDuct` (OpenFOAM's 3-region CHT tutorial run unchanged) |
+| [`tutorials/`](tutorials/) | Ten self-contained cases: `cavity` (laminar, pressure pinning), `stripChannel` (2-D interrupted-fin channel, the primary regression case), `finnedDuct` (3-D duct with a fin and symmetry planes), `stripChannelRAS` (the RANS demonstration), `heatedDuct` (heat transfer, and the Nu = 7.54 physics gate), `porousBlockage` (`fvModels`/`fvConstraints`), `functionObjects` (runtime function objects and residuals), `cyclicConjugate` (cyclic patches in the conjugate temperature system), `foamMultiRunHeatedDuct` (OpenFOAM's 3-region CHT tutorial run unchanged), `cylinderTurek` (transient vortex shedding, the Schäfer–Turek 2D-2 benchmark) |
 | [`tools/`](tools/) | `compare_fields.py`, a cell-by-cell field comparison for structured 2-D meshes, `heated_duct_nusselt.py`, the Nusselt-number post-processor for `heatedDuct`, and a small independent Python finite-volume implementation of the same algorithm used as a cross-check |
 
 ## If it stalls or diverges
@@ -358,7 +359,8 @@ coupledSimpleFoam/
 |   |-- porousBlockage/          2-D channel with a porous block and limitMag
 |   |-- functionObjects/         runtime function objects and residuals
 |   |-- heatedDuct/              2-D channel with isothermal walls, energy on
-|   `-- cyclicConjugate/         cyclic conjugate heat transfer
+|   |-- cyclicConjugate/         cyclic conjugate heat transfer
+|   `-- cylinderTurek/           transient vortex shedding (Schäfer–Turek 2D-2)
 |-- tools/
 |   |-- compare_fields.py        field-by-field comparison of two solutions
 |   |-- heated_duct_nusselt.py   Nusselt number from a heated-case result

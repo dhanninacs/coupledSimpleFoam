@@ -70,8 +70,8 @@ Description
         RHS only; walls contribute nothing.
 
     4.  Optional pseudo-transient continuation (V/dtau on the diagonal,
-        V/dtau*U_old on the RHS), default off. Optional first-order transient
-        p-U (COUPLED/transient, implicit Euler with V/dt on the diagonal), off
+        V/dtau*U_old on the RHS), default off. Optional transient p-U
+        (COUPLED/transient, Euler or backward with outer correctors), off
         by default.
 
     5.  After the solve, phi is rebuilt with exactly the same expression and
@@ -297,7 +297,9 @@ void solveRegion
     //                      12288-cell finnedDuct that PETSc runs in 2.0 s
     //   pseudoTransient    yes for steady runs on PETSc or AmgX
     //                      (pseudoCo default 10)
-    //   adaptiveTolerance  yes on PETSc or AmgX
+    //   adaptiveTolerance  yes on PETSc or AmgX for steady runs; transient
+    //                      runs get relTol 1e-4 per outer corrector instead
+    //   preconditioner     fieldsplit for transient runs on PETSc
     //   pcReuseInterval    8 on PETSc
     // An entry the case sets is never overridden.  The chosen values are
     // written to the log.
@@ -337,10 +339,43 @@ void solveRegion
             chosen.append("pseudoTransient yes");
         }
 
+        // A transient run solves each outer corrector to a fixed relative
+        // tolerance: the steady schedule loosens the solves as the outer
+        // residual falls, which within a time step lets the pressure residual
+        // grow (the Schaefer-Turek cylinder: relTol 0.1, one iteration).
+        const bool isTransient =
+            coupledDict.lookupOrDefault<Switch>("transient", Switch(false));
         if (iterative && !coupledDict.found("adaptiveTolerance"))
         {
-            coupledDict.add("adaptiveTolerance", Switch(true));
-            chosen.append("adaptiveTolerance yes");
+            coupledDict.add("adaptiveTolerance", Switch(!isTransient));
+            chosen.append
+            (
+                word(isTransient ? "adaptiveTolerance no" : "adaptiveTolerance yes")
+            );
+        }
+        if
+        (
+            iterative && isTransient
+         && !coupledDict.lookupOrDefault<Switch>("adaptiveTolerance", Switch(false))
+         && !coupledDict.found("relTol")
+        )
+        {
+            coupledDict.add("relTol", 1e-4);
+            chosen.append("relTol 1e-4");
+        }
+        // The block AMG is built for steady systems; with V/dt on the
+        // momentum diagonal it needs about 30x the iterations of the
+        // field-split Schur preconditioner (transient pitzDaily, dt 5e-5:
+        // 149 against 5 per solve, 12x the wall time).
+        if
+        (
+            b == "PETSc" && isTransient
+         && !coupledDict.found("preconditioner")
+         && !coupledDict.found("petscOptions")
+        )
+        {
+            coupledDict.add("preconditioner", word("fieldsplit"));
+            chosen.append("preconditioner fieldsplit");
         }
 
         // Rebuilding the PETSc preconditioner every outer iteration costs
@@ -381,35 +416,68 @@ void solveRegion
     const scalar pseudoCo =
         coupledDict.lookupOrDefault<scalar>("pseudoCo", 10.0);
 
-    // First-order transient (implicit Euler) p-U. Reuses the pseudo-transient
-    // diagonal with V/dt instead of the pseudo-time step; one coupled solve per
-    // time step, so U at assembly is U_old.
+    // Transient p-U: the time derivative's V/dt part on the momentum diagonal
+    // (and in the Rhie-Chow D_f), its old-time part on the right-hand side.
     const Switch transient
     (
         coupledDict.lookupOrDefault<Switch>("transient", Switch(false))
     );
+    // The time scheme is the case's ddtSchemes entry for U (Euler or
+    // backward); nOuterCorrectors re-assembles convection with the latest
+    // velocity within a time step (Picard), as PIMPLE's outer correctors do.
+    // Turbulence and energy are corrected once per step, after the last
+    // corrector (PIMPLE's turbOnFinalIterOnly default), with the time
+    // derivative their own equations carry.
+    word ddtSchemeName("steadyState");
+    label nOuterCorrectors = 1;
+    bool ddtCorr = true;        // OpenFOAM's transient flux correction
+    scalar transientRelTol = 1e-4;  // per corrector, of its initial residual
+    scalar ddtPhiCoeff = -1;    // < 0: OpenFOAM's 1 - min(|phiCorr|/|phi|, 1)
     if (transient)
     {
+        if (flowOnly || conjugate.valid())
+        {
+            FatalErrorInFunction
+                << "transient p-U is not implemented yet for several fluid"
+                << " regions or with solid regions (COUPLED/solidRegions)"
+                << exit(FatalError);
+        }
+        {
+            ITstream& is = mesh.schemes().ddt("ddt(U)");
+            ddtSchemeName = word(is);
+        }
+        if (ddtSchemeName != "Euler" && ddtSchemeName != "backward")
+        {
+            FatalErrorInFunction
+                << "transient p-U implements the Euler and backward ddt"
+                << " schemes, not " << ddtSchemeName
+                << exit(FatalError);
+        }
+        nOuterCorrectors =
+            coupledDict.lookupOrDefault<label>("nOuterCorrectors", 1);
+        ddtCorr = coupledDict.lookupOrDefault<Switch>("ddtCorr", Switch(true));
+        transientRelTol = coupledDict.lookupOrDefault<scalar>("relTol", 1e-4);
+        ddtPhiCoeff = coupledDict.lookupOrDefault<scalar>("ddtPhiCoeff", -1);
+        if (nOuterCorrectors < 1)
+        {
+            FatalIOErrorInFunction(coupledDict)
+                << "nOuterCorrectors must be >= 1" << exit(FatalIOError);
+        }
+        // keep two old time levels of U and phi (and of T) from the first step
+        U.oldTime().oldTime();
+        phi.oldTime().oldTime();
         if (solveEnergy)
         {
-            FatalErrorInFunction
-                << "transient p-U with solveEnergy is not implemented yet"
-                << exit(FatalError);
+            TPtr().oldTime().oldTime();
         }
-        const IOdictionary mt
-        (
-            IOobject
-            (
-                "momentumTransport", runTime.constant(), mesh,
-                IOobject::MUST_READ, IOobject::NO_WRITE, false
-            )
-        );
-        if (word(mt.lookup("simulationType")) != "laminar")
+        Info<< "COUPLED transient: ddt " << ddtSchemeName
+            << ", nOuterCorrectors " << nOuterCorrectors
+            << ", ddtCorr " << (ddtCorr ? "yes" : "no");
+        if (ddtCorr && ddtPhiCoeff >= 0)
         {
-            FatalErrorInFunction
-                << "transient p-U is implemented for laminar flow only"
-                << exit(FatalError);
+            Info<< " (ddtPhiCoeff " << ddtPhiCoeff << ")";
         }
+        Info<< nl << endl;
     }
 
 
@@ -928,13 +996,19 @@ void solveRegion
 
     runTime.functionObjects().start();
 
+    label corr = 0;     // outer corrector within the time step (transient)
+
     while (true)
     {
         if (transient)
         {
-            if (!runTime.run())
+            if (corr == 0 || corr >= nOuterCorrectors)
             {
-                break;
+                if (!runTime.run())
+                {
+                    break;
+                }
+                corr = 0;
             }
         }
         else if (iter >= nOuterIterations)
@@ -949,9 +1023,23 @@ void solveRegion
         }
         timerLine.clear();
         timerLast = std::chrono::steady_clock::now();
-        runTime++;
+        if (!transient || corr == 0)
+        {
+            runTime++;
 
-        Info<< "Time = " << runTime.userTimeName() << nl << endl;
+            Info<< "Time = " << runTime.userTimeName() << nl << endl;
+        }
+        if (transient)
+        {
+            corr++;
+            if (nOuterCorrectors > 1)
+            {
+                Info<< "outer corrector " << corr << nl << endl;
+            }
+        }
+        // the last outer corrector of the step (every iteration when steady):
+        // turbulence, energy, writing and function objects run on it
+        const bool finalCorr = !transient || corr == nOuterCorrectors;
 
         // ------------------------------------------- momentum operator
         // Identical to the stock incompressibleFluid momentum predictor
@@ -1050,12 +1138,34 @@ void solveRegion
 
         // ------------------------------- pseudo-transient continuation
         scalarField dtauDiag(mesh.nCells(), 0.0);
+        vectorField ddtSrc;     // transient: the old-time part of ddt(U)*V
+        scalar cN = 1, cO = 1, cOO = 0;
         if (transient)
         {
+            // Euler, or backward with OpenFOAM's coefficients
+            // (backwardDdtScheme, variable deltaT), which falls back to Euler
+            // on a step whose two old levels are the same time (the first)
             const scalar dt = runTime.deltaTValue();
+            const volVectorField& U0 = U.oldTime();
+            const volVectorField& U00 = U0.oldTime();
+            if
+            (
+                ddtSchemeName == "backward"
+             && U00.timeIndex() != U0.timeIndex()
+            )
+            {
+                const scalar dt0 = runTime.deltaT0Value();
+                cOO = dt*dt/(dt0*(dt + dt0));
+                cN = 1 + dt/(dt + dt0);
+                cO = cN + cOO;
+            }
+            ddtSrc.setSize(mesh.nCells());
             forAll(dtauDiag, celli)
             {
-                dtauDiag[celli] = mesh.V()[celli]/dt;
+                const scalar Vdt = mesh.V()[celli]/dt;
+                dtauDiag[celli] = cN*Vdt;
+                ddtSrc[celli] =
+                    Vdt*(cO*U0.primitiveField()[celli] - cOO*U00.primitiveField()[celli]);
                 aP[celli] += vector(1, 1, 1)*dtauDiag[celli];
             }
         }
@@ -1116,6 +1226,67 @@ void solveRegion
         // ------------------------------------- lagged pressure gradient
         const volVectorField gradP(fvc::grad(p));
         const surfaceVectorField gradPf(fvc::interpolate(gradP));
+
+        // ------------------------------- transient flux correction
+        // OpenFOAM's ddtCorr (ddtScheme::fvcDdtPhiCorr, as in PIMPLE's
+        // phiHbyA += interpolate(rAU)*ddtCorr(U, phi)): with V/dt in D_f, the
+        // flux would otherwise depend on dt, and a converged steady state
+        // would drift when run as a transient.  Explicit: Df times
+        // coeff/dt*(cO*(phi0 - flux(U0)) - cOO*(phi00 - flux(U00))), with
+        // OpenFOAM's coupling coefficient 1 - min(|phiCorr|/|phi0|, 1), zero on
+        // patches where U is fixed.  It enters the continuity rows and the
+        // rebuilt flux exactly like the lagged Rhie-Chow term.
+        surfaceScalarField ddtFlux
+        (
+            IOobject("ddtFlux", runTime.name(), mesh),
+            mesh,
+            dimensionedScalar(phi.dimensions(), 0)
+        );
+        if (transient && ddtCorr)
+        {
+            const surfaceScalarField& phi0 = phi.oldTime();
+            surfaceScalarField phiCorr
+            (
+                cO*(phi0 - fvc::flux(U.oldTime()))
+            );
+            if (cOO != 0)
+            {
+                phiCorr -=
+                    cOO*(phi0.oldTime() - fvc::flux(U.oldTime().oldTime()));
+            }
+            surfaceScalarField coeff
+            (
+                1.0
+              - min
+                (
+                    mag(phiCorr)
+                   /(mag(phi0) + dimensionedScalar(phi.dimensions(), small)),
+                    scalar(1)
+                )
+            );
+            if (ddtPhiCoeff >= 0)
+            {
+                coeff = dimensionedScalar(dimless, ddtPhiCoeff);
+            }
+            forAll(U.boundaryField(), patchi)
+            {
+                if (U.boundaryField()[patchi].fixesValue())
+                {
+                    coeff.boundaryFieldRef()[patchi] = 0;
+                }
+            }
+            const scalar rDt = 1.0/runTime.deltaTValue();
+            ddtFlux.primitiveFieldRef() =
+                rDt*Df.primitiveField()*coeff.primitiveField()
+               *phiCorr.primitiveField();
+            forAll(ddtFlux.boundaryField(), patchi)
+            {
+                ddtFlux.boundaryFieldRef()[patchi] =
+                    rDt*Df.boundaryField()[patchi]
+                   *coeff.boundaryField()[patchi]
+                   *phiCorr.boundaryField()[patchi];
+            }
+        }
 
         sectionTimer("operators");
         // ==================================================== ASSEMBLY
@@ -1182,7 +1353,11 @@ void solveRegion
                         sys.set(k++, r0 + c, r0 + c, diag[celli] + dtp[celli]);
                         rhs[r0 + c - rs] += Usrc[celli][c];
 
-                        if (transient || pseudoTransient)
+                        if (transient)
+                        {
+                            rhs[r0 + c - rs] += ddtSrc[celli][c];
+                        }
+                        else if (pseudoTransient)
                         {
                             rhs[r0 + c - rs] += dtp[celli]*U[celli][c];
                         }
@@ -1312,7 +1487,9 @@ void solveRegion
                 {
                     const label rO = blockSize*gCell[own[facei]];
                     const label rN = blockSize*gCell[nei[facei]];
-                    const scalar gl = Df[facei]*(gradPf[facei] & Seff[facei]);
+                    const scalar gl =
+                        Df[facei]*(gradPf[facei] & Seff[facei])
+                      + ddtFlux[facei];
 
                     sys.addRhs(rO + 3, -gl);
                     sys.addRhs(rN + 3,  gl);
@@ -1384,6 +1561,7 @@ void solveRegion
                         (
                             rO + 3,
                            -pDf[i]*(pGradPf[i] & pSeff[i])
+                          - ddtFlux.boundaryField()[patchi][i]
                         );
                     }
                 }
@@ -1473,11 +1651,12 @@ void solveRegion
                                 pDf[i]*pMagSf[i]*pgBC[i]
                             );
 
-                            // lagged Rhie-Chow term
+                            // lagged Rhie-Chow term (and ddtCorr)
                             sys.addRhs
                             (
                                 rO + 3,
                                -pDf[i]*(gradP[celli] & pSeff[i])
+                              - ddtFlux.boundaryField()[patchi][i]
                             );
                         }
                     }
@@ -1548,6 +1727,18 @@ void solveRegion
         }
 
         sectionTimer("residuals");
+
+        // A transient solves each corrector to relTol of ITS OWN initial
+        // residual.  PETSc's default test is relative to ||b||, which in a
+        // transient holds V/dt*U_old: with the solve warm-started from the
+        // previous corrector it passes before the first iteration, and the
+        // pressure is not solved at all (pitzDaily at dt 5e-5: one iteration
+        // per solve, the p residual unchanged).  setRelTol also selects the
+        // initial-residual test.
+        if (transient && !adaptiveTolerance)
+        {
+            lsolver->setRelTol(transientRelTol);
+        }
         // ================================ adaptive inner tolerance (E-W)
         // The nonlinear residual driving the forcing term is the SAME
         // normalised block residual the convergence test above uses, reduced
@@ -1651,7 +1842,8 @@ void solveRegion
                 phi[facei] =
                     (Uf & Sf[facei])
                   - Cf*(p[n] - p[o])
-                  + Df[facei]*(gradPf[facei] & Seff[facei]);
+                  + Df[facei]*(gradPf[facei] & Seff[facei])
+                  + ddtFlux[facei];
             }
 
             List<vector> nbrU;
@@ -1697,7 +1889,8 @@ void solveRegion
                         pphi[i] =
                             (Uf & pSf[i])
                           - Cf*(nbrP[bStart + i] - p[fc[i]])
-                          + pDf[i]*(pGradPf[i] & pSeff[i]);
+                          + pDf[i]*(pGradPf[i] & pSeff[i])
+                          + ddtFlux.boundaryField()[patchi][i];
                     }
                 }
                 else
@@ -1752,6 +1945,7 @@ void solveRegion
                                 pDf[i]*pMagSf[i]
                                *(pgIC[i]*p[celli] + pgBC[i]);
                             f += pDf[i]*(gradP[celli] & pSeff[i]);
+                            f += ddtFlux.boundaryField()[patchi][i];
                         }
 
                         pphi[i] = f;
@@ -1866,11 +2060,14 @@ void solveRegion
         // "Solving for k, Initial residual = ..." lines, so the log stays
         // foamLog/PyFoam parseable.  For a laminar (Stokes) model both calls
         // are no-ops, which is why the laminar path is bit-for-bit unchanged.
-        if (viscosity.valid())
+        if (finalCorr)
         {
-            viscosity->correct();
+            if (viscosity.valid())
+            {
+                viscosity->correct();
+            }
+            momentumTransport->correct();
         }
-        momentumTransport->correct();
 
         sectionTimer("turbulence");
         // ================================== segregated energy transport
@@ -1886,7 +2083,7 @@ void solveRegion
         // viscous heating, so nothing computed here re-enters the momentum
         // rows and the coupled assembly is untouched.  doc/USAGE.md 9 states
         // the limits that follow.
-        if (solveEnergy)
+        if (solveEnergy && finalCorr)
         {
             volScalarField& T = TPtr();
 
@@ -1921,6 +2118,10 @@ void solveRegion
                     fvm::div(phi, T, multiRegionCase::TdivScheme(mesh))
                   - fvm::laplacian(alphaEff, T)
                 );
+                if (transient)
+                {
+                    TEqn += fvm::ddt(T);
+                }
 
                 TEqn.relax();
 
@@ -2045,13 +2246,16 @@ void solveRegion
             runTime.writeNow();
             writeMultiRegionPressure();
         }
-        else
+        else if (finalCorr)
         {
             runTime.write();
             writeMultiRegionPressure();
         }
 
-        runTime.functionObjects().execute();
+        if (finalCorr)
+        {
+            runTime.functionObjects().execute();
+        }
 
         Info<< "ExecutionTime = " << runTime.elapsedCpuTime() << " s"
             << "  ClockTime = " << runTime.elapsedClockTime() << " s"

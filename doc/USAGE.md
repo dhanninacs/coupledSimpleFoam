@@ -462,7 +462,6 @@ supported, and silently absent rather than diagnosed:
 
 - MRF, mesh motion, `adjustPhi`
 - energy equation, conjugate heat transfer, multiphase, compressibility
-- transient time-accurate simulation
 
 The former `divDevTauCorrection` switch no longer exists; the momentum operator
 always carries the explicit `dev2(T(grad U))` flux, supplied by OpenFOAM
@@ -565,7 +564,10 @@ backend**; only the active backend reads them.
 | `pseudoTransient` | `Switch` | `yes` for steady runs on PETSc or AmgX, else `no` (section 2.7) | Enable pseudo-transient continuation: adds `V/dtau` to the three momentum diagonals. It is left out of the Rhie-Chow coefficient `D_f`, so the converged answer does not depend on it. A relaxation device, not a time-accurate scheme. See section 4.3. |
 | `pseudoCo` | `scalar` | `10` (was `200`) | Target pseudo-Courant number setting the local step `dtau = pseudoCo*h/max(mag(U), 0.05*Uref)` with `h = cbrt(V)`. Lower is more damping. Has no effect unless `pseudoTransient` is on. |
 | `pseudoUref` | `scalar` | `0` | Reference velocity for the `0.05*Uref` floor. `0` means auto: the global maximum of `mag(U)` over internal cells and all boundary faces, recomputed each outer iteration. Set it explicitly when the starting field is zero everywhere except a small inlet, so that the floor is meaningful from the first iteration. |
-| `transient` | `Switch` | `no` | First-order implicit-Euler transient p-U: `V/dt` on the momentum diagonals and `U_old` on the right-hand side, one coupled solve per time step, driven by the `controlDict` time loop. Laminar only; `solveEnergy` and RAS stop the run at start-up. `pseudoTransient`/`pseudoCo` are ignored when it is on. See section 4.9. |
+| `transient` | `Switch` | `no` | Transient p-U driven by the `controlDict` time loop, Euler or backward from `ddtSchemes`, with turbulence and energy. `pseudoTransient`/`pseudoCo` are ignored when it is on. See section 4.9. |
+| `nOuterCorrectors` | `label` | `1` | Transient only: coupled solves per time step. |
+| `ddtCorr` | `Switch` | `yes` | Transient only: OpenFOAM's transient flux correction in the Rhie-Chow flux. |
+| `ddtPhiCoeff` | `scalar` | OpenFOAM's formula | Transient only: a constant coefficient for `ddtCorr` (1 makes the steady limit exact). |
 | `tolerance` | `scalar` | Eigen `1e-10`, PETSc `1e-30` | Absolute linear-solver tolerance. Eigen: the `BiCGSTAB` iterative tolerance (unused by `SparseLU`, which is direct). PETSc: the `KSPSetTolerances` absolute tolerance, deliberately set unreachably tight so that `relTol` is what stops the inner solve. |
 | `maxLinearIter` | `label` | Eigen `2000`, PETSc `5000` | Inner iteration cap. Unused by `SparseLU`. For large RANS systems, capping this at ~500 and pairing it with a looser `relTol` is the measured recipe (section 4.4). |
 | `dropTolerance` | `scalar` | `1e-4` | Eigen `IncompleteLUT` drop tolerance. `BiCGSTAB` path only. (Was `1e-5`; with `fillFactor 5` the preconditioner builds about 10x faster and the outer loop converges in the same number of iterations.) |
@@ -1605,38 +1607,77 @@ OpenFOAM's own serial work, the momentum operator (0.13 s) and the `kEpsilon`
 update (0.13 s), which `foamRun` pays as well; the GPU part (setup, upload,
 solve) is about 0.11 s.
 
-### 4.9 Transient p-U (first-order prototype)
+### 4.9 Transient p-U
 
 `COUPLED { transient yes; }` turns the steady Picard loop into a transient
-time loop. At each step the momentum diagonal gets `V/dt` (instead of the
-pseudo-time `V/dtau`) and the right-hand side `V/dt * U_old`; the same block
-system is solved once and the fields are advanced, with `runTime.write()`
-writing at the usual `writeControl` times. The case needs a transient
-`controlDict` (`deltaT`, `endTime`) and an Euler `ddtSchemes` entry; the
-solver itself always uses implicit Euler.
+time loop, driven by `controlDict` (`deltaT`, `endTime`, `writeControl`).
 
-Limitations of this first version:
+```
+COUPLED
+{
+    transient          yes;
+    nOuterCorrectors   3;      // coupled solves per time step (default 1)
+    ddtCorr            yes;    // OpenFOAM's transient flux correction (default yes)
+    // ddtPhiCoeff     1;      // constant ddtCorr coefficient; default: OpenFOAM's formula
+    // relTol          1e-4;   // per corrector, of that solve's initial residual
+}
+```
 
-- **Laminar only.** `solveEnergy` or a RAS/LES `momentumTransport` stops the
-  run at start-up; the energy and turbulence equations have no transient term.
-- **No transient flux correction (`ddtCorr`).** The Rhie-Chow flux is the
-  steady one. On the 64 x 64 cavity this costs nothing measurable: adding
-  OpenFOAM's `ddtCorr` term changed the `t = 1` field by less than 1e-5.
+- **Time scheme:** `ddtSchemes { default Euler; }` or `backward` (second order,
+  falling back to Euler on the first step). Others stop the run at start-up.
+- **Outer correctors:** each step re-solves the coupled p-U system
+  `nOuterCorrectors` times with updated coefficients (the PIMPLE outer loop).
+  Turbulence, the energy equation, writing and function objects run once per
+  step, after the last corrector.
+- **Turbulence and energy:** RAS models are corrected once per step, and the
+  energy equation gets its `ddt(T)` term with the same scheme.
+- **`ddtCorr`:** as in OpenFOAM, the Rhie-Chow flux carries
+  `rAU*ddtCouplingCoeff*(phi_old - flux(U_old))/dt`, so a converged run does not
+  depend on the step size. A run started from a steady solution stays on it:
+  heatedDuct with a frozen flow kept U unchanged to round-off, and its
+  temperature matched OpenFOAM's `scalarTransport` to 3e-5 K at `relTol 1e-10`.
+- **Linear solver defaults:** with no `relTol` or `adaptiveTolerance` set,
+  each corrector solves to `relTol 1e-4` of its own initial residual. PETSc's
+  default test, relative to the right-hand side, passed before the first
+  iteration in a transient, because the right-hand side holds `V/dt*U_old`. On
+  PETSc the field-split preconditioner is the transient default: the block AMG
+  needed about 30 times its iterations per solve on transient pitzDaily.
+- **Not yet:** solid regions (conjugate) and several fluid regions stop the
+  run at start-up.
 
-Measured on the 64 x 64 cavity (Re 100, Euler, from rest; max |dU| over all
-cells):
+**Vortex shedding, Schäfer–Turek 2D-2** (`tutorials/cylinderTurek`, 24,520
+cells, Re 100, serial; window t >= 5 s):
 
-| Comparison | max \|dU\| |
-|---|---|
-| `t = 1`, `dt = 0.01`, against `foamRun` PISO at the same `dt` (2 correctors) | 1.1e-2 |
-| `t = 1` against `foamRun` PISO at `dt = 0.0005` (converged reference): `dt` = 0.01 / 0.005 / 0.0025 | 2.1e-2 / 1.1e-2 / 7.6e-3 |
-| `t = 1`, that reference against PISO itself at `dt = 0.01` | 3.2e-2 |
-| `t = 20` against the steady solution, vertical centreline | 1.0e-5 |
-| `div(phi)`, every step to `t = 20` | <= 1.7e-15 |
+| Run | dt | Cd max | Cl max | St |
+|---|---:|---:|---:|---:|
+| coupledSimpleFoam, 3 correctors | 0.005 | 3.211 | 0.978 | 0.2977 |
+| coupledSimpleFoam, 2 correctors | 0.002 | 3.213 | 0.984 | 0.2986 |
+| coupledSimpleFoam, 2 correctors | 0.001 | 3.211 | 0.977 | 0.2987 |
+| `foamRun` PISO, 2 correctors | 0.001 | 3.245 | 1.101 | 0.2957 |
+| Schäfer & Turek (1996) | | 3.22-3.24 | 0.99-1.01 | 0.295-0.305 |
 
-Creeping flow (lid 0.01 m/s, Re 1) matches an independent staggered-grid
-(MAC) Stokes solver to 0.2% in kinetic energy at `t = 0.1` and `0.2`, on 64 and
-128 cells a side.
+At Δt 0.005 s (Courant number about 5) the coupled run is within 0.3% of its
+Δt 0.001 s result.
+
+**Turbulent, pitzDaily kEpsilon** (12,225 cells, dt 5e-5 to t = 0.05, from the
+tutorial's initial fields; max |difference| over the range of each field,
+against `foamRun` PIMPLE with 3 outer correctors):
+
+| Run | U | p | k | nut |
+|---|---:|---:|---:|---:|
+| `foamRun`, 1 outer corrector | 4.5e-2 | 4.7e-2 | 3.6e-2 | 3.2e-2 |
+| coupledSimpleFoam, 1 corrector | 4.0e-2 | 5.4e-2 | 1.1e-1 | 1.2e-1 |
+| coupledSimpleFoam, 3 correctors | 2.7e-2 | 4.3e-2 | 9.2e-2 | 1.1e-1 |
+
+The start-up of this case is chaotic, so the two solvers' own corrector counts
+differ from each other by as much. The coupled run took 223 s against
+`foamRun`'s 116 s with 3 correctors each: at a small step the coupled solve
+costs more than PISO, and its advantage is a larger step.
+
+Earlier laminar cavity checks (64 x 64, Re 100, Euler): at `t = 1`, dt 0.01,
+max |dU| 1.1e-2 against `foamRun` PISO at the same dt; at `t = 20` the
+centreline matches the steady solution to 1.0e-5. Creeping flow (Re 1) matches
+an independent staggered-grid Stokes solver to 0.2% in kinetic energy.
 
 **Building the `foamRun` reference:** start from the tutorial but **remove
 `relaxationFactors`** and use `PIMPLE { nOuterCorrectors 1; nCorrectors 2; }`.

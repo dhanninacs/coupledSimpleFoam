@@ -1,0 +1,70 @@
+#!/bin/sh
+#------------------------------------------------------------------------------
+# coupledSimpleFoam tutorial `cylinderTurek` - the Schaefer-Turek 2D-2 cylinder
+# benchmark (laminar vortex shedding at Re = 100) with the transient coupled
+# p-U solver.
+#
+# This file is part of coupledSimpleFoam and is distributed under the GNU
+# General Public License version 3; see the LICENSE file at the root of this
+# repository.
+#
+# Usage
+#     ./Allrun
+#
+# Serial; about 25 minutes (1600 steps of dt = 0.005 s to t = 8 s, three outer
+# correctors each).  Compares the drag and lift maxima and the Strouhal number
+# with the benchmark's ranges, and exits non-zero if a value lies outside them
+# by more than 2 % or a step fails, so it is usable as a regression test.
+#------------------------------------------------------------------------------
+cd "${0%/*}" || exit 1
+
+if [ -z "$WM_PROJECT_DIR" ]
+then
+    echo "$0: the OpenFOAM environment is not set." 1>&2
+    echo "    Source the installation's etc/bashrc first, for example" 1>&2
+    echo "        . /opt/openfoam14/etc/bashrc" 1>&2
+    exit 1
+fi
+
+if ! command -v coupledSimpleFoam > /dev/null 2>&1
+then
+    echo "$0: coupledSimpleFoam is not on PATH." 1>&2
+    echo "    Build it with the repository's ./Allwmake first." 1>&2
+    exit 1
+fi
+
+runApp()
+{
+    _app=$1
+    shift
+    echo "Running $_app on $PWD"
+    if ! "$_app" "$@" > "log.$_app" 2>&1
+    then
+        echo "$0: $_app FAILED; last 20 lines of log.$_app:" 1>&2
+        tail -20 "log.$_app" 1>&2
+        exit 1
+    fi
+}
+
+#------------------------------------------------------------------------------
+# Mesh (an O-grid around the cylinder, about 24,500 cells) and the parabolic
+# inlet profile, both written by stdlib Python scripts
+#------------------------------------------------------------------------------
+python3 makeMesh.py || exit 1
+runApp blockMesh
+
+rm -rf 0
+cp -r 0.orig 0
+python3 setInlet.py || exit 1
+
+#------------------------------------------------------------------------------
+# Solve
+#------------------------------------------------------------------------------
+runApp coupledSimpleFoam
+
+#------------------------------------------------------------------------------
+# Report: Cd max, Cl max and St over t >= 5 s against Schaefer & Turek (1996)
+#------------------------------------------------------------------------------
+python3 benchmark.py . 5
+
+#------------------------------------------------------------------------------

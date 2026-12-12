@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Transient mode (`COUPLED { transient yes; }`) now takes the `backward` scheme as well as
+  Euler, several outer correctors per step (`nOuterCorrectors`), RAS turbulence and the energy
+  equation, and OpenFOAM's transient flux correction (`ddtCorr`, `ddtPhiCoeff`), so the answer
+  no longer depends on the step size. Several fluid regions and solid regions still stop the
+  run at start-up.
+- Tutorial `cylinderTurek`: the Schäfer–Turek 2D-2 cylinder at Re = 100. At Δt = 0.005 s it gives
+  Cd max 3.211, Cl max 0.978 and St 0.2977, against the benchmark's 3.22–3.24, 0.99–1.01 and
+  0.295–0.305.
 - `doc/CLUSTER.md`: building with PETSc and hypre (Ubuntu packages, Spack), matching the MPI of
   OpenFOAM, PETSc and the launcher, a SLURM job script (`tools/hpc/coupledSimpleFoam.slurm`),
   rank and thread placement, and FoamWin's MS-MPI build.
@@ -17,6 +25,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Transient runs solve each outer corrector to `relTol 1e-4` of its own initial residual (no
+  adaptive tolerance) and use the field-split preconditioner on PETSc. Before, PETSc's test
+  relative to the right-hand side passed with no iterations and the pressure went unsolved.
 - With `OMP_NUM_THREADS` unset, each rank now starts its share of the node's processors (all of
   the ones it is bound to), at most one thread per 10,000 cells, instead of a thread per hardware
   thread of the node. Four ranks of stripChannel took 414 s instead of 3 s when another job
