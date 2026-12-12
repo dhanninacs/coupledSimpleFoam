@@ -26,6 +26,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `preconditioner blockAMG`, now the PETSc default unless a case gives `petscOptions`: a CPU port of
+  gpuSimpleFoam's block aggregation AMG for the coupled 4x4 blocks (pairwise aggregation on the
+  pressure couplings, K-cycle, single-precision block-Jacobi smoothing, 10-float blocks where no
+  velocity cross-coupling exists) as a PETSc shell preconditioner inside FGMRES, with a global coarse
+  correction across ranks in parallel. On a 512k-cell lid-driven cube the p-U solve is 1.83x faster
+  than the fieldsplit-Schur default on one rank and 1.71x on 8 (whole run 98.1 s against 160.1 s,
+  55.4 s against 84.6 s); on a 512k-cell heated duct 1.33-1.38x. Answers are unchanged: the
+  parallel tutorials take the same outer iterations and their pressure drops move by under 3e-6
+  relative (the parallel references are updated). `preconditioner fieldsplit` or any
+  `petscOptions` brings the previous behaviour back. New keys `amgPasses`, `amgSweeps`, `amgOmega`,
+  `amgKcycleLevels`, `amgCoarseMax`, `amgGlobalCoarse`, `amgCompact`, `amgVerbose` (doc/USAGE.md
+  3.8).
+
 - `solver AmgX;` (`libamgxSolvers`) runs under `-parallel` and with cyclic
   patches (FoamWin issue #3). Processor, processorCyclic and cyclic faces become
   off-diagonal entries of one global matrix; the master rank gathers the rows

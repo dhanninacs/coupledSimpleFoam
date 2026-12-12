@@ -520,6 +520,8 @@ COUPLED
     pcReuseInterval     1;        // 1 = rebuild the PC every outer iteration
                                   // (8 by default on PETSc, see 2.7)
     petscOptions        "...";    // see 2.4 for the shipped default
+    preconditioner      blockAMG; // blockAMG (default unless petscOptions
+                                  // is given) | fieldsplit, see 3.8
 
     // ---- adaptive inner tolerance (Eisenstat-Walker) ---------------------
     adaptiveTolerance   no;       // no -> relTol above is used unchanged
@@ -576,7 +578,16 @@ backend**; only the active backend reads them.
 | `adaptiveAlpha` | `scalar` | `1.5` | Eisenstat-Walker exponent on the residual ratio. `1 < alpha <= 2` gives the superlinear tightening this is chosen for; `2` is the classic quadratic choice and tightens hardest. Only read when `adaptiveTolerance` is on. |
 | `reusePreconditioner` | `bool` | `no` | Freeze the PETSc preconditioner after its first build and keep it for the whole run (`KSPSetReusePreconditioner`). **Measured counterproductive** - see section 4.6. Present for experimentation, not for production. Takes precedence over `pcReuseInterval`, which is then ignored with a warning. |
 | `pcReuseInterval` | `label` | `8` when `linearSolver` is left to the default or set to PETSc and the key is absent (section 2.7); `1` in the backend itself | Rebuild the PETSc preconditioner on outer iterations `1, N+1, 2N+1, ...` and reuse it in between. `1` rebuilds every outer iteration. Unlike `reusePreconditioner` this is a *periodic refresh*, not a permanent freeze - the reuse flag is explicitly turned back off on a rebuild iteration. Must be `>= 1`; anything less is a fatal error. See section 4.7. |
-| `petscOptions` | `string` | the fieldsplit-Schur + hypre string in 2.4 | Free-form PETSc options string, inserted with `PetscOptionsInsertString` after `PetscInitialize`. Everything about the preconditioner and the Krylov method is set here; no rebuild is ever needed to change it. Also settable through the `PETSC_OPTIONS` environment variable. |
+| `petscOptions` | `string` | the fieldsplit-Schur + hypre string in 2.4 | Giving it selects `preconditioner fieldsplit` unless `preconditioner` is set too. Free-form PETSc options string, inserted with `PetscOptionsInsertString` after `PetscInitialize`. Everything about the preconditioner and the Krylov method is set here; no rebuild is ever needed to change it. Also settable through the `PETSC_OPTIONS` environment variable. |
+| `preconditioner` | `word` | `blockAMG` unless the case gives `petscOptions`, then `fieldsplit` | `blockAMG`: the block aggregation AMG of section 3.8 inside FGMRES, under its own options prefix `bamg_` (so `-bamg_ksp_type ...` still reaches the Krylov method). `fieldsplit`: everything comes from `petscOptions` (section 2.4). |
+| `amgPasses` | `label` | `3` | blockAMG: pairwise passes per level, so aggregates of about `2^amgPasses` cells. 2 needs fewer iterations, 4 more; 3 was fastest on 1 and 8 ranks. |
+| `amgSweeps` | `label` | `1` | blockAMG: weighted block-Jacobi sweeps before and after each coarse correction. 2 cut iterations by under 10% and cost 40% more per application. |
+| `amgOmega` | `scalar` | `0.8` | blockAMG: block-Jacobi weight. |
+| `amgKcycleLevels` | `label` | `-1` | blockAMG: coarse levels that use the K-cycle (two GCR steps per coarse solve); `-1` all. |
+| `amgCoarseMax` | `label` | `128` serial; `max(8, 512/ranks)` in parallel | blockAMG: stop coarsening at this many block rows per rank. In parallel the coarsest levels of all ranks form the global coarse system, factored densely on every rank. |
+| `amgGlobalCoarse` | `word` | `multiplicative` in parallel, `none` serial | blockAMG: the correction across ranks (section 3.8). `additive` was measured useless. |
+| `amgCompact` | `Switch` | `yes` | blockAMG: store off-diagonal blocks as 10 floats when no block couples velocity components (checked per level, at every rebuild). |
+| `amgVerbose` | `Switch` | `no` | blockAMG: print the levels (rows and blocks) at set-up. `CSF_BAMG_TIMING=1` in the environment also prints set-up and application times after every solve. |
 | `solveEnergy` | `Switch` | `no` | Solve a temperature transport equation, segregated, after the coupled p-U solve of each outer iteration. **With it off nothing about the run changes**: `T` is not constructed, no `0/T` is read and no extra line is printed. With it on the case must provide `0/T`, a `solvers { T { ... } }` entry and `div(phi,T)` / `laplacian(alphaEff,T)` schemes; a missing `0/T` is a fatal error naming the switch. `T` is a **passive** scalar and never feeds back into momentum - see section 9. |
 | `Pr` | `scalar` | `0.71` | Laminar Prandtl number, used as `alphaEff = nu/Pr + nut/Prt`. Only read when `solveEnergy` is on. Must be positive. Air is 0.71, water at 20 C about 7. It lives here rather than in `constant/physicalProperties` because for a passive scalar it is a coefficient of the transport equation, not a property the viscosity model knows about - the same choice OpenFOAM's own `scalarTransport` function object makes with its `alphal`. |
 | `Prt` | `scalar` | `0.85` | Turbulent Prandtl number. Only read when `solveEnergy` is on, and only has an effect when a RAS model makes `nut` non-zero. Must be positive. |
@@ -617,6 +628,9 @@ Rules that bite:
   information only (section 6.4).
 
 ### 2.4 The shipped `petscOptions` default
+
+Used with `preconditioner fieldsplit`, which a case gets by giving `petscOptions`
+or by naming it; without either the PETSc backend uses blockAMG (section 3.8).
 
 Fieldsplit-Schur with hypre BoomerAMG on the Schur block, in the form section
 3.6 measured on a 2.15M-cell duct: upper factorisation with the `a11` Schur
@@ -739,6 +753,7 @@ COUPLED defaults chosen for this case (512000 cells): linearSolver PETSc; pseudo
 | `pseudoTransient` | `yes` for a steady run on PETSc or AmgX, at `pseudoCo 10` |
 | `adaptiveTolerance` | `yes` on PETSc or AmgX (`relTolMax 1e-1`, `relTolMin 1e-8`) |
 | `pcReuseInterval` | `8` on PETSc |
+| `preconditioner` | `blockAMG` on PETSc, unless the case gives `petscOptions` (a backend default rather than a logged choice) |
 
 An entry the case sets is never changed. `SparseLU` solves every outer
 iteration exactly and converges fastest without damping, so nothing else is
@@ -751,12 +766,15 @@ and 55 at `10`.
 A `COUPLED` dictionary that sets only `nOuterIterations`, the pressure
 reference and `residualControl`, on an idle i9-13900 (8 ranks unless noted):
 
-| Case | `foamRun` | Earlier hand-tuned recipe | Defaults |
-| --- | --- | --- | --- |
-| 512k-cell lid-driven cube | 1252 iterations, 219.3 s | 99 outer, 264.0 s | 68 outer, 62.3 s |
-| 512k-cell lid-driven cube, 1 rank | - | - | 67 outer, 117.5 s |
-| 512k-cell heated duct | 484 iterations, 113.1 s | 11 outer, 20.9 s | 26 outer, 32.5 s |
-| 512k-cell heated duct, 1 rank | - | 11 outer, 47.1 s | 24 outer, 66.1 s |
+| Case | `foamRun` | Earlier hand-tuned recipe | Defaults with fieldsplit | Defaults (blockAMG) |
+| --- | --- | --- | --- | --- |
+| 512k-cell lid-driven cube | 1252 iterations, 219.3 s | 99 outer, 264.0 s | 68 outer, 62.3 s | 66 outer, **42.7 s** |
+| 512k-cell lid-driven cube, 1 rank | - | - | 67 outer, 117.5 s | 65 outer, **81.5 s** |
+| 512k-cell heated duct | 484 iterations, 113.1 s | 11 outer, 20.9 s | 26 outer, 32.5 s | 27 outer, **29.6 s** |
+| 512k-cell heated duct, 1 rank | - | 11 outer, 47.1 s | 24 outer, 66.1 s | 25 outer, **64.4 s** |
+
+The heated duct gains least because its separate temperature solve (BoomerAMG,
+unchanged) is now about half of each run.
 
 The hand-tuned recipe is `pseudoCo 50`, `relTolMax 3e-2`, `pcReuseInterval 8`
 and the same PETSc options. The duct converges in fewer outer iterations with
@@ -1021,6 +1039,78 @@ systems-AMG setting silently degenerates into scalar AMG on a saddle-point
 system - which does not work at all (section 3.3). All the runs above passed
 it, and all of them carried `-options_left`, which reported no unused options.
 A block-AMG experiment without both is not measuring what it believes it is.
+
+The purpose-built version this section called for now exists: section 3.8.
+Pairwise aggregation on the pressure couplings, a K-cycle and a single-precision
+block-Jacobi smoother, each written for the 4x4 blocks, cost less per outer
+iteration than the Schur splitting, where the generic hierarchies above cost
+three to four times more.
+
+### 3.8 The blockAMG preconditioner
+
+`preconditioner blockAMG` (the default on PETSc unless the case gives
+`petscOptions`) is a CPU port of gpuSimpleFoam's GPU block solver, written for
+the coupled system's 4x4 blocks (`src/coupledSimpleFoam/blockAmg.H`):
+
+- **Coarsening.** Pairwise matching on a scalar strength matrix taken from each
+  block's pressure-pressure entry, relative to its row's diagonal and averaged
+  over the two directions so that one-way upwind couplings still pair; three
+  passes per level, so aggregates of about 8 cells. Piecewise-constant
+  prolongation of whole blocks, Galerkin coarse blocks.
+- **Cycle.** One weighted block-Jacobi sweep before and after each coarse
+  correction (the inverse of each 4x4 diagonal block), a K-cycle (two GCR
+  steps) on the coarse levels, and the coarsest level inverted exactly. The
+  cycle runs in single precision; FGMRES around it in double. The input is
+  scaled to unit RMS so the float inner products do not underflow near
+  convergence. The pressure row pinned by `pRefCell`, an identity row among
+  entries orders of magnitude smaller, gets the mean pressure diagonal inside
+  the preconditioner only.
+- **Storage.** Where no off-diagonal block couples velocity components, which
+  held on every case tried, including RANS and the 2-D tutorials, off-diagonal
+  blocks are stored as 10 floats instead of 16. The cycle is limited by memory
+  bandwidth, so this alone made each application 25% faster.
+- **Parallel.** Each rank runs the hierarchy on its own rows (block Jacobi
+  across ranks). Alone, that took a 512k-cell cube on 8 ranks from 481 to 1979
+  iterations. A global coarse correction restores it: the coarsest level of
+  every rank forms one dense system, factored on every rank, and each
+  application ends with `z += P A_c^-1 R (r - A z)`. `R A` is held by columns,
+  so that product needs no halo exchange: 805 iterations, and with `R A`
+  instead of a PETSc `MatMult` each application lost a fifth of its cost.
+- **Set-up.** Once per preconditioner rebuild (`pcReuseInterval`); the
+  aggregation is kept for the run and only the values are recomputed.
+
+Measured and not kept: a 4x4 block matrix (BAIJ) for the Krylov method
+(PETSc's AIJ stores only each block's non-zeros and its product was faster);
+flexible BiCGStab instead of FGMRES (fewer iterations, the same time);
+additive instead of multiplicative coarse correction (no fewer iterations).
+
+Limits: blockAMG needs a PETSc build, so a binary without PETSc (FoamWin's
+Windows build among them) keeps Eigen. The global coarse system is factored
+densely on every rank; at `max(8, 512/ranks)` block rows per rank it stays
+near 500 rows up to about 64 ranks, and beyond that it needs a distributed
+coarse solve (step 4.8).
+
+Measured on an idle i9-13900, the same case files with and without
+`petscOptions` (so fieldsplit against blockAMG and nothing else changed);
+"solve" is the `timing` line's `solve+residuals` summed over the run:
+
+| Case | Ranks | Outer, fieldsplit / blockAMG | Solve, fieldsplit / blockAMG | Wall, fieldsplit / blockAMG |
+| --- | --- | --- | --- | --- |
+| 512k-cell lid-driven cube | 1 | 66 / 66 | 138.0 / **75.3 s** (1.83x) | 160.1 / **98.1 s** |
+| 512k-cell lid-driven cube | 8 | 67 / 66 | 72.8 / **42.5 s** (1.71x) | 84.6 / **55.4 s** |
+| 512k-cell heated duct | 1 | 20 / 23 | 32.9 / **24.8 s** (1.33x) | 69.1 / **64.8 s** |
+| 512k-cell heated duct | 8 | 22 / 26 | 18.4 / **13.3 s** (1.38x) | 33.6 / **30.6 s** |
+| 64k-cell duct sheared to 51 deg | 1 | 22 / 23 | 4.3 / **2.6 s** | 5.7 / **4.1 s** |
+| 64k-cell duct sheared to 72 deg | 1 | 41 / 40 | 9.7 / **6.8 s** | 11.8 / **8.3 s** |
+| 64k-cell duct sheared to 80 deg | 1 | 55 / 53 | 19.9 / **11.1 s** | 22.7 / **13.1 s** |
+
+The heated duct converges in a few more outer iterations with blockAMG: the
+inner solve meets the same adaptive tolerance on the whole vector but leaves a
+different split of the error between velocity and pressure. The tutorials give
+the same answers: on 4 ranks stripChannel, finnedDuct and stripChannelRAS take
+36, 22 and 140 outer iterations as with fieldsplit, and their pressure drops
+moved by under 3e-6 relative; with blockAMG forced, porousBlockage and
+cyclicConjugate pass their checks.
 
 ## 4. Convergence tuning
 

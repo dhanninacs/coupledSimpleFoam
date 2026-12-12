@@ -97,6 +97,11 @@ Nu = 7.54.
   runs, PETSc `MATMPIAIJ` + `KSP` for MPI, AmgX for one NVIDIA GPU. The backend is a runtime keyword, not
   a build variant, and the parallel result reproduces the serial one to 1e-10 or
   better.
+- **A block AMG for the coupled system.** On PETSc the default preconditioner
+  is `blockAMG`, an aggregation AMG written for the 4x4 blocks with a
+  single-precision cycle and a global coarse correction across ranks: on a
+  512k-cell lid-driven cube the p-U solve is 1.8x faster than fieldsplit-Schur
+  on one rank and 1.7x on 8 ([`doc/USAGE.md`](doc/USAGE.md) 3.8).
 - **Runtime-selectable preconditioners.** The whole PETSc options string is a
   dictionary entry. The `[u,v,w] / [p]` fieldsplit index sets come free from the
   block-4 interleaving, so Schur-complement preconditioning needs no code.

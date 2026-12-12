@@ -123,7 +123,7 @@ Verified with OpenFOAM 14 (build `14-7b05503f98a8`):
 | Quantity | Serial (Eigen SparseLU) | 4 ranks (PETSc) |
 |---|---|---|
 | Coupled outer iterations | **146** | **140** |
-| Inlet-to-outlet Δp | **0.79309206** | **0.79309189** |
+| Inlet-to-outlet Δp | **0.79309206** | **0.79309196** |
 
 Both Δp values agree to 7 significant figures. Unlike the laminar cases,
 neither the iteration count nor the last digits of Δp are identical between

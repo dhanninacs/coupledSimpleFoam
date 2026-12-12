@@ -34,7 +34,13 @@ Description
 
     Only compiled when the build found PETSc (-DHAVE_PETSC, see Make/options).
 
-    Defaults: KSP fgmres with a fieldsplit-Schur preconditioner - bjacobi
+    Preconditioner: "blockAMG" by default (the block aggregation AMG of
+    blockAmg.H as a PCSHELL inside FGMRES, under the options prefix bamg_,
+    with a global coarse correction in parallel), or, when the case gives
+    petscOptions or names preconditioner fieldsplit, whatever those options
+    say, with this default string:
+
+    KSP fbcgs with a fieldsplit-Schur preconditioner - bjacobi
     with sub-ILU on the velocity block, hypre BoomerAMG on the Schur
     complement - which requires a PETSc configured with hypre.  Everything
     can be overridden without recompiling, either through the PETSC_OPTIONS
@@ -121,6 +127,14 @@ class petscCoupledSolver
         //  tolerance, which also selects the initial-residual-relative KSP
         //  convergence test (see setRelTol and solve)
         bool adaptiveRelTol_;
+
+        //- Preconditioner: "fieldsplit" (petscOptions decide) or
+        //  "blockAMG" (the block aggregation AMG of blockAmg.H, applied
+        //  to each rank's own rows, inside FGMRES)
+        word preconditioner_;
+
+        //- blockAMG state (a bamgContext), nullptr otherwise
+        void* bamgPtr_;
 
 
 public:

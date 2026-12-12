@@ -99,7 +99,7 @@ The research and the baseline reorder the steps in the roadmap. New order, with 
 | 1 | **4.5a Conjugate temperature through PETSc** (done, section 4) (BoomerAMG-preconditioned CG/BiCGStab), serial first | 98% of a conjugate iteration is the Eigen ILUT solve; PETSc is already a dependency | cht case: conjugate mode faster than `foamMultiRun` on one core, same answer to 1e-8 |
 | 2 | **4.5b Parallel conjugate assembly** (done, section 4) | The same solve then runs on N ranks; no patch pair has to stay on one processor (the ESI limit) | cht on 8 ranks faster than `foamMultiRun` on 8 |
 | 3 | **4.4 Case-aware defaults** (done, section 4) | The cavity's 100 outer iterations; one recipe does not fit closed and through-flow cases | cavity converges in under 30 outer iterations with no hand tuning |
-| 4 | **4.3 CPU block AMG** (port of gpuAMG, FP32 cycle inside FP64 Krylov) | 56-95% of every iteration is the p-U solve, and its scaling is the cap | p-U solve 2x faster than the fieldsplit recipe on 1 and 8 ranks |
+| 4 | **4.3 CPU block AMG** (done, section 4) (port of gpuAMG, FP32 cycle inside FP64 Krylov) | 56-95% of every iteration is the p-U solve, and its scaling is the cap | p-U solve 2x faster than the fieldsplit recipe on 1 and 8 ranks |
 | 5 | **4.6 Multi-region**, reading `foamMultiRun`'s layout | Builds on 4.5; monolithic is the consensus beyond two regions | a 3-region public case runs unchanged from `foamMultiRun`'s files |
 | 6 | **4.2 Assembly**, MPI + OpenMP | Only 5-8% today; worth it once the solves shrink | assembly under 3% of an iteration |
 | 7 | **4.7 Small cases**, **4.8 cluster recipes** and a multi-node scaling run | Needs a cluster; the single-node baseline above is the reference | 1-4 node table in this file |
@@ -107,6 +107,62 @@ The research and the baseline reorder the steps in the roadmap. New order, with 
 Every step re-runs `bench_cpu.sh` and adds its rows here, so each claim stays measured.
 
 ## 4. Results by step
+
+### 4.3 CPU block AMG
+
+`preconditioner blockAMG` (`src/coupledSimpleFoam/blockAmg.H`, described in
+[USAGE.md 3.8](USAGE.md#38-the-blockamg-preconditioner)) ports gpuSimpleFoam's
+block solver to the CPU as a PETSc shell preconditioner inside FGMRES, and is now
+the PETSc default unless a case gives `petscOptions`. The same case files with
+and without `petscOptions` on an idle i9-13900:
+
+| Case | Ranks | p-U solve, fieldsplit | p-U solve, blockAMG | Wall, fieldsplit | Wall, blockAMG |
+| --- | --- | --- | --- | --- | --- |
+| 512k-cell lid-driven cube | 1 | 138.0 s | **75.3 s** (1.83x) | 160.1 s | **98.1 s** |
+| 512k-cell lid-driven cube | 8 | 72.8 s | **42.5 s** (1.71x) | 84.6 s | **55.4 s** |
+| 512k-cell heated duct | 1 | 32.9 s | **24.8 s** (1.33x) | 69.1 s | **64.8 s** |
+| 512k-cell heated duct | 8 | 18.4 s | **13.3 s** (1.38x) | 33.6 s | **30.6 s** |
+
+With a minimal `COUPLED` dictionary the cube now takes 42.7 s on 8 ranks
+(5.1x `foamRun`'s 219.3 s; 62.3 s with the 4.4 defaults) and 81.5 s on one.
+
+The target, a p-U solve 2x faster than the fieldsplit recipe on 1 and 8 ranks,
+is **not fully met**: 1.71-1.83x on the cube and 1.33-1.38x on the duct. What
+the time is spent on, from `-log_view` and per-level timers:
+
+- **The cycle is memory-bound.** The finest level's four matrix passes ran at
+  about 11.5 GB/s on one core, close to what one core draws. Storing the
+  off-diagonal blocks as 10 floats instead of 16 (no block couples velocity
+  components on any case tried) took 25% off each application. On 8 ranks the
+  same application costs three times as much, because the ranks share the
+  memory bus.
+- **Block Jacobi across ranks** alone quadrupled the iterations on 8 ranks (481
+  to 1979). A global coarse correction built from every rank's coarsest level,
+  applied multiplicatively with `R A` held by columns (no halo exchange),
+  brought it back to about 800, and to 866 with aggregates of 8, which are
+  cheaper per iteration.
+- **What remains outside the preconditioner** is PETSc's own double-precision
+  `MatMult` (AIJ, about 11 ms per product per rank at 64k cells) and the FGMRES
+  orthogonalisation: about a third of the solve. A 4x4 block matrix (BAIJ) was
+  slower, because AIJ stores only each block's non-zeros.
+- **On the duct the temperature solve**, BoomerAMG and unchanged, is now about
+  half of the run, which is why the whole-run gain there is small.
+
+Measured and not kept: two smoothing sweeps (40% more per application for
+under 10% fewer iterations), aggregates of 4 or 16 (8 was fastest), a K-cycle
+on only the first one or two coarse levels, an additive coarse correction,
+BAIJ for the Krylov matrix, and flexible BiCGStab instead of FGMRES.
+
+Correctness: every serial tutorial is unchanged (they solve with `SparseLU`);
+on 4 ranks stripChannel, finnedDuct and stripChannelRAS take the same outer
+iterations as with fieldsplit and their pressure drops moved by under 3e-6
+relative, the new values now being the tutorials' parallel references;
+sheared ducts up to 80 degrees non-orthogonality converge in the same or fewer
+outer iterations, 1.4-1.8x faster.
+
+Not covered: FoamWin's Windows build of coupledSimpleFoam has no PETSc, so it
+keeps Eigen; and the dense global coarse system limits the parallel path to
+about 64 ranks until step 4.8 replaces it with a distributed coarse solve.
 
 ### 4.4 Case-aware defaults
 

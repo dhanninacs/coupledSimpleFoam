@@ -37,7 +37,11 @@ Description
 #ifdef HAVE_PETSC
 
 #include <vector>
+#include <algorithm>
+#include <cmath>
 #include <petscksp.h>
+
+#include "blockAmg.H"
 
 #include "IOstreams.H"
 #include "Pstream.H"
@@ -48,6 +52,339 @@ Description
 namespace
 {
     bool petscInitialisedHere_ = false;
+
+    //- The blockAMG shell preconditioner: the 4x4 blocks of the rows and
+    //  columns this rank owns (block Jacobi across ranks), a cbamg::Solver
+    //  on them, and where each COO triplet lands
+    struct bamgContext
+    {
+        cbamg::Solver amg;
+        std::vector<long> dst;          //!< triplet -> value slot, -1: off-rank column
+        const double* vals = nullptr;   //!< the triplet values of the current solve
+        int nCells = 0;
+        bool structured = false;
+        int setups = 0;
+        double tSetup = 0, tApply = 0;
+        int nApply = 0;
+
+        // Global coarse correction (parallel): the coarsest local level of
+        // every rank, one dense system on all ranks.  Block Jacobi across
+        // ranks alone loses the couplings between subdomains, which
+        // quadrupled the iterations on 8 ranks.
+        int cg = 0;                     //!< 0 none, 1 multiplicative, 2 additive
+        int me = 0, np = 1, NCg = 0;
+        long rowStart = 0;
+        std::vector<int> cmap, offC;
+        std::vector<int> gJ;            //!< triplet -> global coarse column block
+        std::vector<double> LU, rc;
+        std::vector<int> piv;
+        Vec work = nullptr;
+        std::vector<int> cellStart;
+
+        // R A by columns: for each local cell j, the coarse rows I it
+        // feeds and the 4x4 block sum_{i in I} A_ij, so that R (r - A z)
+        // needs no halo exchange (a rank sums over its own columns and the
+        // coarse vector is summed over the ranks anyway)
+        std::vector<int> raPtr, raI;
+        std::vector<double> raV;
+        std::vector<long> locK, locSlot;          //!< own-column triplets
+        std::vector<long> sendK;                  //!< other-column triplets, by owner
+        std::vector<int> sendCnt, sendDsp, recvCnt, recvDsp;
+        std::vector<long> recvSlot;
+        std::vector<double> sendBuf, recvBuf;
+
+        explicit bamgContext(const cbamg::Options& o, const int cgMode) : amg(o), cg(cgMode) {}
+
+        ~bamgContext()
+        {
+            if (work) VecDestroy(&work);
+        }
+
+        void coarseStructure(const Foam::coupledLinearSystem& sys)
+        {
+            MPI_Comm_rank(PETSC_COMM_WORLD, &me);
+            MPI_Comm_size(PETSC_COMM_WORLD, &np);
+            cmap = amg.coarsestMap();
+            const int ncl = amg.rows(amg.levels() - 1);
+            std::vector<int> nc(np), ncell(np);
+            MPI_Allgather(&ncl, 1, MPI_INT, nc.data(), 1, MPI_INT, PETSC_COMM_WORLD);
+            MPI_Allgather(&nCells, 1, MPI_INT, ncell.data(), 1, MPI_INT, PETSC_COMM_WORLD);
+            offC.assign(np + 1, 0);
+            std::vector<int> cellStart(np + 1, 0);
+            for (int q = 0; q < np; q++) { offC[q+1] = offC[q] + nc[q]; cellStart[q+1] = cellStart[q] + ncell[q]; }
+            NCg = offC[np];
+            std::vector<int> all(cellStart[np]);
+            MPI_Allgatherv(cmap.data(), nCells, MPI_INT, all.data(), ncell.data(), cellStart.data(), MPI_INT, PETSC_COMM_WORLD);
+            const long ne = sys.nEntries();
+            gJ.assign(ne, -1);
+            for (long k = 0; k < ne; k++)
+            {
+                const long c = sys.col(k);
+                const long cell = c/4;
+                const int q = int(std::upper_bound(cellStart.begin(), cellStart.end(), int(cell)) - cellStart.begin()) - 1;
+                gJ[k] = offC[q] + all[cellStart[q] + int(cell - cellStart[q])];
+            }
+            rowStart = sys.rowStart();
+            this->cellStart = cellStart;
+
+            // R A by columns
+            const long nl = 4L*nCells;
+            std::vector<std::vector<int>> out(np);
+            std::vector<std::vector<long>> outK(np);
+            std::vector<int> locKey;
+            locK.clear();
+            for (long k = 0; k < ne; k++)
+            {
+                const long rr = sys.row(k) - rowStart;
+                if (rr < 0 || rr >= nl) continue;
+                const int I = offC[me] + cmap[rr/4];
+                const long c = sys.col(k);
+                const int q = int(std::upper_bound(cellStart.begin(), cellStart.end(), int(c/4)) - cellStart.begin()) - 1;
+                const int jl = int(c/4) - cellStart[q];
+                const int off = int(4*(rr%4) + c%4);
+                if (q == me) { locK.push_back(k); locKey.push_back(jl); locKey.push_back(I); locKey.push_back(off); }
+                else { out[q].push_back(jl); out[q].push_back(I); out[q].push_back(off); outK[q].push_back(k); }
+            }
+            sendCnt.assign(np, 0); recvCnt.assign(np, 0); sendDsp.assign(np + 1, 0); recvDsp.assign(np + 1, 0);
+            for (int q = 0; q < np; q++) sendCnt[q] = int(outK[q].size());
+            MPI_Alltoall(sendCnt.data(), 1, MPI_INT, recvCnt.data(), 1, MPI_INT, PETSC_COMM_WORLD);
+            for (int q = 0; q < np; q++) { sendDsp[q+1] = sendDsp[q] + sendCnt[q]; recvDsp[q+1] = recvDsp[q] + recvCnt[q]; }
+            sendK.clear();
+            std::vector<int> sbuf, rbuf(3*size_t(recvDsp[np]));
+            for (int q = 0; q < np; q++) { sendK.insert(sendK.end(), outK[q].begin(), outK[q].end()); sbuf.insert(sbuf.end(), out[q].begin(), out[q].end()); }
+            {
+                std::vector<int> c3(np), d3(np), rc3(np), rd3(np);
+                for (int q = 0; q < np; q++) { c3[q] = 3*sendCnt[q]; d3[q] = 3*sendDsp[q]; rc3[q] = 3*recvCnt[q]; rd3[q] = 3*recvDsp[q]; }
+                MPI_Alltoallv(sbuf.data(), c3.data(), d3.data(), MPI_INT, rbuf.data(), rc3.data(), rd3.data(), MPI_INT, PETSC_COMM_WORLD);
+            }
+            std::vector<std::vector<int>> rows(nCells);
+            for (size_t m = 0; m < locK.size(); m++) rows[locKey[3*m]].push_back(locKey[3*m+1]);
+            for (int m = 0; m < recvDsp[np]; m++) rows[rbuf[3*m]].push_back(rbuf[3*m+1]);
+            raPtr.assign(nCells + 1, 0);
+            for (int j = 0; j < nCells; j++)
+            {
+                std::sort(rows[j].begin(), rows[j].end());
+                rows[j].erase(std::unique(rows[j].begin(), rows[j].end()), rows[j].end());
+                raPtr[j+1] = raPtr[j] + int(rows[j].size());
+            }
+            raI.resize(raPtr[nCells]);
+            for (int j = 0; j < nCells; j++) std::copy(rows[j].begin(), rows[j].end(), raI.begin() + raPtr[j]);
+            auto slot = [&](const int jl, const int I, const int off)
+            {
+                const int e = raPtr[jl] + int(std::lower_bound(raI.begin() + raPtr[jl], raI.begin() + raPtr[jl+1], I) - (raI.begin() + raPtr[jl]));
+                return 16L*e + off;
+            };
+            locSlot.resize(locK.size());
+            for (size_t m = 0; m < locK.size(); m++) locSlot[m] = slot(locKey[3*m], locKey[3*m+1], locKey[3*m+2]);
+            recvSlot.resize(recvDsp[np]);
+            for (int m = 0; m < recvDsp[np]; m++) recvSlot[m] = slot(rbuf[3*m], rbuf[3*m+1], rbuf[3*m+2]);
+            raV.assign(16*size_t(raPtr[nCells]), 0.0);
+            sendBuf.resize(sendK.size());
+            recvBuf.resize(recvDsp[np]);
+        }
+
+        void raRefresh()
+        {
+            std::fill(raV.begin(), raV.end(), 0.0);
+            for (size_t m = 0; m < locK.size(); m++) raV[locSlot[m]] += vals[locK[m]];
+            for (size_t m = 0; m < sendK.size(); m++) sendBuf[m] = vals[sendK[m]];
+            MPI_Alltoallv(sendBuf.data(), sendCnt.data(), sendDsp.data(), MPI_DOUBLE, recvBuf.data(), recvCnt.data(), recvDsp.data(), MPI_DOUBLE, PETSC_COMM_WORLD);
+            for (size_t m = 0; m < recvSlot.size(); m++) raV[recvSlot[m]] += recvBuf[m];
+        }
+
+        //- Assemble the global coarse matrix (each rank its rows, summed)
+        //  and factor it on every rank
+        void coarseRefresh()
+        {
+            const int N = 4*NCg;
+            LU.assign(size_t(N)*N, 0.0);
+            const long ne = long(gJ.size());
+            const long nl = 4L*nCells;
+            for (long k = 0; k < ne; k++)
+            {
+                const long r = rowIdx[k] - rowStart;
+                if (r < 0 || r >= nl) continue;
+                const int I = offC[me] + cmap[r/4];
+                LU[size_t(4*I + r%4)*N + 4*gJ[k] + colIdx[k]%4] += vals[k];
+            }
+            MPI_Allreduce(MPI_IN_PLACE, LU.data(), N*N, MPI_DOUBLE, MPI_SUM, PETSC_COMM_WORLD);
+            raRefresh();
+            piv.assign(N, -1);
+            double dmax = 0;
+            for (int i = 0; i < N; i++) dmax = std::max(dmax, std::fabs(LU[size_t(i)*N + i]));
+            for (int k = 0; k < N; k++)
+            {
+                int p = k;
+                for (int i = k + 1; i < N; i++) if (std::fabs(LU[size_t(i)*N + k]) > std::fabs(LU[size_t(p)*N + k])) p = i;
+                piv[k] = p;
+                if (p != k) for (int j = 0; j < N; j++) std::swap(LU[size_t(k)*N + j], LU[size_t(p)*N + j]);
+                const double d = LU[size_t(k)*N + k];
+                if (std::fabs(d) <= 1e-14*dmax) { LU[size_t(k)*N + k] = 0; continue; }
+                for (int i = k + 1; i < N; i++)
+                {
+                    double& m = LU[size_t(i)*N + k];
+                    if (m == 0) continue;
+                    m /= d;
+                    const double* rk = &LU[size_t(k)*N];
+                    double* ri = &LU[size_t(i)*N];
+                    for (int j = k + 1; j < N; j++) ri[j] -= m*rk[j];
+                }
+            }
+            rc.assign(N, 0.0);
+        }
+
+        //- rc = A_c^-1 rc (rc already summed over the ranks)
+        void coarseSolve()
+        {
+            const int N = 4*NCg;
+            for (int k = 0; k < N; k++) if (piv[k] != k) std::swap(rc[k], rc[piv[k]]);
+            for (int i = 0; i < N; i++)
+            {
+                double s = rc[i];
+                const double* ri = &LU[size_t(i)*N];
+                for (int j = 0; j < i; j++) s -= ri[j]*rc[j];
+                rc[i] = s;
+            }
+            for (int i = N - 1; i >= 0; i--)
+            {
+                double s = rc[i];
+                const double* ri = &LU[size_t(i)*N];
+                for (int j = i + 1; j < N; j++) s -= ri[j]*rc[j];
+                rc[i] = ri[i] != 0 ? s/ri[i] : 0.0;
+            }
+        }
+
+        std::vector<long> rowIdx, colIdx;
+
+        void structure(const Foam::coupledLinearSystem& sys)
+        {
+            const long rs = sys.rowStart();
+            const long nl = sys.nLocalRows();
+            nCells = int(nl/4);
+            const long ne = sys.nEntries();
+            std::vector<std::vector<int>> cols(nCells);
+            for (int i = 0; i < nCells; i++) cols[i].push_back(i);
+            for (long k = 0; k < ne; k++)
+            {
+                const long r = sys.row(k) - rs, c = sys.col(k) - rs;
+                if (r < 0 || r >= nl || c < 0 || c >= nl) continue;
+                cols[r/4].push_back(int(c/4));
+            }
+            std::vector<int> rowPtr(nCells + 1, 0), col;
+            for (int i = 0; i < nCells; i++)
+            {
+                std::vector<int>& v = cols[i];
+                std::sort(v.begin(), v.end());
+                v.erase(std::unique(v.begin(), v.end()), v.end());
+                rowPtr[i+1] = rowPtr[i] + int(v.size());
+            }
+            col.reserve(rowPtr[nCells]);
+            for (int i = 0; i < nCells; i++) col.insert(col.end(), cols[i].begin(), cols[i].end());
+            dst.assign(ne, -1);
+            for (long k = 0; k < ne; k++)
+            {
+                const long r = sys.row(k) - rs, c = sys.col(k) - rs;
+                if (r < 0 || r >= nl || c < 0 || c >= nl) continue;
+                const int i = int(r/4), j = int(c/4);
+                const int e = rowPtr[i] + int(std::lower_bound(col.begin() + rowPtr[i], col.begin() + rowPtr[i+1], j) - (col.begin() + rowPtr[i]));
+                dst[k] = 16*long(e) + 4*(r%4) + (c%4);
+            }
+            std::vector<double> v(16*size_t(rowPtr[nCells]), 0.0);
+            fill(v.data());
+            amg.setup(nCells, rowPtr, col, v.data());
+            if (cg)
+            {
+                rowIdx.resize(ne);
+                colIdx.resize(ne);
+                for (long k = 0; k < ne; k++) { rowIdx[k] = sys.row(k); colIdx[k] = sys.col(k); }
+                coarseStructure(sys);
+            }
+            structured = true;
+        }
+
+        void fill(double* v) const
+        {
+            const long ne = long(dst.size());
+            for (long k = 0; k < ne; k++)
+            {
+                if (dst[k] >= 0) v[dst[k]] += vals[k];
+            }
+        }
+    };
+
+    PetscErrorCode bamgSetUp(PC pc)
+    {
+        void* p = nullptr;
+        PCShellGetContext(pc, &p);
+        bamgContext& c = *static_cast<bamgContext*>(p);
+        const double t0 = MPI_Wtime();
+        if (c.structured)
+        {
+            double* v = c.amg.values();
+            const size_t m = 16*size_t(c.amg.nnz0());
+            std::fill(v, v + m, 0.0);
+            c.fill(v);
+            c.amg.refresh();
+            if (c.cg) c.coarseRefresh();
+        }
+        c.setups++;
+        c.tSetup += MPI_Wtime() - t0;
+        return 0;
+    }
+
+    PetscErrorCode bamgApply(PC pc, Vec x, Vec y)
+    {
+        void* p = nullptr;
+        PCShellGetContext(pc, &p);
+        bamgContext& c = *static_cast<bamgContext*>(p);
+        const double t0 = MPI_Wtime();
+        const PetscScalar* xa;
+        PetscScalar* ya;
+        VecGetArrayRead(x, &xa);
+        VecGetArrayWrite(y, &ya);
+        c.amg.apply(xa, ya);
+        VecRestoreArrayWrite(y, &ya);
+        if (c.cg)
+        {
+            const long nl = 4L*c.nCells;
+            const PetscScalar* ra = xa;
+            if (c.cg == 1)
+            {
+                // R (r - A z) = R r - (R A) z, R A held by columns
+                std::fill(c.rc.begin(), c.rc.end(), 0.0);
+                const PetscScalar* za;
+                VecGetArrayRead(y, &za);
+                for (int j = 0; j < c.nCells; j++)
+                {
+                    const int I0 = c.offC[c.me] + c.cmap[j];
+                    for (int p = 0; p < 4; p++) c.rc[4*I0 + p] += xa[4*j + p];
+                    const double* z = za + 4*size_t(j);
+                    for (int e = c.raPtr[j]; e < c.raPtr[j+1]; e++)
+                    {
+                        const double* B = &c.raV[16*size_t(e)];
+                        double* t = &c.rc[4*size_t(c.raI[e])];
+                        for (int p = 0; p < 4; p++)
+                            t[p] -= B[4*p]*z[0] + B[4*p+1]*z[1] + B[4*p+2]*z[2] + B[4*p+3]*z[3];
+                    }
+                }
+                VecRestoreArrayRead(y, &za);
+            }
+            else
+            {
+                std::fill(c.rc.begin(), c.rc.end(), 0.0);
+                for (long i = 0; i < nl; i++) c.rc[4*(c.offC[c.me] + c.cmap[i/4]) + i%4] += ra[i];
+            }
+            MPI_Allreduce(MPI_IN_PLACE, c.rc.data(), int(c.rc.size()), MPI_DOUBLE, MPI_SUM, PETSC_COMM_WORLD);
+            c.coarseSolve();
+            VecGetArray(y, &ya);
+            for (long i = 0; i < nl; i++) ya[i] += c.rc[4*(c.offC[c.me] + c.cmap[i/4]) + i%4];
+            VecRestoreArray(y, &ya);
+        }
+        VecRestoreArrayRead(x, &xa);
+        c.tApply += MPI_Wtime() - t0;
+        c.nApply++;
+        return 0;
+    }
 }
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
@@ -107,8 +444,55 @@ Foam::petscCoupledSolver::petscCoupledSolver(const dictionary& dict)
     reusePC_(dict.lookupOrDefault<bool>("reusePreconditioner", false)),
     pcReuseInterval_(dict.lookupOrDefault<label>("pcReuseInterval", 1)),
     nSolves_(0),
-    adaptiveRelTol_(false)
+    adaptiveRelTol_(false),
+    // blockAMG unless the case gives its own petscOptions (which are
+    // written for a PETSc preconditioner, fieldsplit by default)
+    preconditioner_
+    (
+        dict.lookupOrDefault<word>
+        (
+            "preconditioner",
+            dict.found("petscOptions") ? "fieldsplit" : "blockAMG"
+        )
+    ),
+    bamgPtr_(nullptr)
 {
+    if (preconditioner_ != "fieldsplit" && preconditioner_ != "blockAMG")
+    {
+        FatalErrorInFunction
+            << "preconditioner " << preconditioner_ << " unknown; "
+            << "valid: fieldsplit (petscOptions decide), blockAMG"
+            << exit(FatalError);
+    }
+
+    if (preconditioner_ == "blockAMG")
+    {
+        cbamg::Options o;
+        o.sweeps = dict.lookupOrDefault<label>("amgSweeps", 1);
+        o.omega = float(dict.lookupOrDefault<scalar>("amgOmega", o.omega));
+        o.passes = dict.lookupOrDefault<label>("amgPasses", 3);
+        o.kcycleLevels = dict.lookupOrDefault<label>("amgKcycleLevels", o.kcycleLevels);
+        o.compact = dict.lookupOrDefault<bool>("amgCompact", o.compact);
+        o.verbose = dict.lookupOrDefault<bool>("amgVerbose", false) && Pstream::master();
+        // in parallel each rank coarsens its rows to a few block rows, which
+        // become its share of the global coarse system
+        // (the global system is factored densely on every rank, so its
+        // size, about the ranks times this, is kept near 500 block rows)
+        o.coarseMax = dict.lookupOrDefault<label>
+        (
+            "amgCoarseMax",
+            Pstream::parRun() ? std::max(8, 512/Pstream::nProcs()) : o.coarseMax
+        );
+        const word gc(dict.lookupOrDefault<word>("amgGlobalCoarse", Pstream::parRun() ? "multiplicative" : "none"));
+        if (gc != "none" && gc != "multiplicative" && gc != "additive")
+        {
+            FatalErrorInFunction
+                << "amgGlobalCoarse " << gc << " unknown; valid: none, multiplicative, additive"
+                << exit(FatalError);
+        }
+        bamgPtr_ = new bamgContext(o, gc == "multiplicative" ? 1 : gc == "additive" ? 2 : 0);
+    }
+
     if (pcReuseInterval_ < 1)
     {
         FatalErrorInFunction
@@ -176,6 +560,9 @@ Foam::petscCoupledSolver::petscCoupledSolver(const dictionary& dict)
 
 Foam::petscCoupledSolver::~petscCoupledSolver()
 {
+    delete static_cast<bamgContext*>(bamgPtr_);
+    bamgPtr_ = nullptr;
+
     if (built_)
     {
         Mat A = static_cast<Mat>(matPtr_);
@@ -219,6 +606,7 @@ Foam::label Foam::petscCoupledSolver::solve
     {
         MatCreate(PETSC_COMM_WORLD, &A);
         MatSetSizes(A, nLocal, nLocal, nGlobal, nGlobal);
+
         MatSetType(A, Pstream::parRun() ? MATMPIAIJ : MATSEQAIJ);
 
         // The unknowns are interleaved [u,v,w,p] per cell, i.e. a genuine
@@ -262,7 +650,29 @@ Foam::label Foam::petscCoupledSolver::solve
         VecDuplicate(b, &s);
 
         KSPCreate(PETSC_COMM_WORLD, &ksp);
+
+        if (bamgPtr_)
+        {
+            // Its own options prefix, so the fieldsplit options of the
+            // default petscOptions do not apply; -bamg_ksp_... still can.
+            // FGMRES: the K-cycle makes the preconditioner vary.
+            KSPSetOptionsPrefix(ksp, "bamg_");
+            KSPSetType(ksp, KSPFGMRES);
+            KSPGMRESSetRestart(ksp, 30);
+        }
+
         KSPSetFromOptions(ksp);
+
+        if (bamgPtr_)
+        {
+            PC pc;
+            KSPGetPC(ksp, &pc);
+            PCSetType(pc, PCSHELL);
+            PCShellSetContext(pc, bamgPtr_);
+            PCShellSetSetUp(pc, bamgSetUp);
+            PCShellSetApply(pc, bamgApply);
+            PCShellSetName(pc, "blockAMG");
+        }
 
         if (reusePC_)
         {
@@ -394,7 +804,36 @@ Foam::label Foam::petscCoupledSolver::solve
 
     nSolves_++;
 
+    if (bamgPtr_)
+    {
+        bamgContext& c = *static_cast<bamgContext*>(bamgPtr_);
+        c.vals = reinterpret_cast<const double*>(sys.valData());
+        if (!c.structured)
+        {
+            const double t0 = MPI_Wtime();
+            c.structure(sys);
+            c.tSetup += MPI_Wtime() - t0;
+            Info<< "blockAMG: " << c.amg.levels() << " levels, "
+                << c.nCells << " block rows on this rank";
+            if (c.cg)
+            {
+                Info<< ", global coarse system " << c.NCg << " block rows ("
+                    << (c.cg == 1 ? "multiplicative" : "additive") << ")";
+            }
+            Info<< endl;
+        }
+    }
+
     KSPSolve(ksp, b, s);
+
+    if (bamgPtr_ && std::getenv("CSF_BAMG_TIMING"))
+    {
+        const bamgContext& c = *static_cast<const bamgContext*>(bamgPtr_);
+        Info<< "blockAMG: setups " << c.setups << " (" << c.tSetup
+            << " s), applications " << c.nApply << " (" << c.tApply
+            << " s)" << endl;
+        if (Pstream::master()) c.amg.report();
+    }
 
     KSPConvergedReason reason;
     KSPGetConvergedReason(ksp, &reason);

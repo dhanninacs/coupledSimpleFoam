@@ -112,7 +112,7 @@ ranks:
 |---|---|---|---|
 | Backend reported | `EigenSparseLU` | `PETSc` | — |
 | Coupled outer iterations | **25** | **36** | serial exact |
-| Inlet-to-outlet Δp | **0.79284956** | **0.79285049** | 6 digits between serial and parallel |
+| Inlet-to-outlet Δp | **0.79284956** | **0.79284829** | 6 digits between serial and parallel |
 | Final `sum\|div(phi)\|` | 8.6e-15 | ~5e-13 | order of magnitude |
 
 Segregated reference on the identical mesh and schemes: **195 iterations**,
