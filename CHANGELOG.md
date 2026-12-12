@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A PETSc p-U solve that fails with a reused preconditioner (`pcReuseInterval`) is repeated once
+  with a fresh one, and a reused one gets at most 10x the iterations of the last fresh solve. The
+  shell of `shellAndTubeHeatExchanger` diverged from its second outer iteration without this.
+- A `foamMultiRun` fluid region now writes `phi` as a mass flux (rho*phi, kg/s) and computes it
+  from U at the start instead of reading it, and a turbulent one also writes `alphat` (rho nut /
+  Prt, with the patch types of the case's own `alphat`), so `foamPostProcess -solver fluid
+  -func wallHeatFlux` and a `foamMultiRun` restart read the results.
+
 - Pseudo-time damping no longer changes the converged answer. `V/dtau` was in the Rhie-Chow
   coefficient `D_f = V/aP`, so the result depended on `pseudoCo`: stripChannel's pressure drop was
   0.79304 at `pseudoCo 10` against 0.79285 undamped, and tighter residuals did not move it. `D_f`
@@ -25,6 +33,14 @@ All notable changes to this project are documented here. The format follows
   now match their `SparseLU` references in the same iteration counts (32 and 188; 25).
 
 ### Added
+
+- Several fluid regions in a `foamMultiRun` case (`regionSolvers` with more than one `fluid`).
+  Each fluid's flow is solved in turn, then the temperature of every region as one system,
+  repeated to `residualControl T`. `Prt` is read from each fluid's `thermophysicalTransport`.
+  Interface faces are now paired with OpenFOAM's `matchPoints`, so the two sides may be numbered
+  differently. On OpenFOAM's `shellAndTubeHeatExchanger` (two fluids, one solid, 1.13M cells,
+  8 ranks) it converges in 1109 s; `foamMultiRun` took 1550 s for 1000 iterations and was still
+  44 K from its steady state. The heat exchanged agrees to 0.12% (`doc/CPU-HPC.md` section 4.6).
 
 - `foamMultiRun` cases run unchanged. With no `-region`, a `controlDict` with `regionSolvers` (one
   `fluid`, any number of `solid` regions) selects the conjugate mode:

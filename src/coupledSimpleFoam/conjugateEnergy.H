@@ -71,8 +71,8 @@ class conjugateEnergy
 {
     struct interface
     {
-        //- The two regions (0 = fluid, s + 1 = solid s; rA < rB) and their
-        //  interface patches
+        //- The two regions (f < nFluid_: fluid f; nFluid_ + s: solid s;
+        //  rA < rB) and their interface patches
         label rA;
         label rB;
         label pA;
@@ -96,9 +96,11 @@ class conjugateEnergy
         labelList pairOfB;
     };
 
-    fvMesh& fluid_;
-    volScalarField& Tf_;
-    const scalar rhoCp_;
+    //- The fluid regions, their temperatures and rho*Cp
+    UPtrList<fvMesh> fluids_;
+    UPtrList<volScalarField> Tfs_;
+    scalarList rhoCps_;
+    label nFluid_;
     const word solverName_;
     const scalar tolerance_;
     const label maxIter_;
@@ -111,12 +113,12 @@ class conjugateEnergy
     //- Each solid's heat sources from its fvModels, in W per cell (empty
     //  when it has none)
     List<scalarField> heatSource_;
-    //- The fluid's div(phi,T) scheme name (multiRegionCase::TdivScheme)
-    const word TdivScheme_;
+    //- Each fluid's div(phi,T) scheme name (multiRegionCase::TdivScheme)
+    wordList TdivSchemes_;
     List<interface> ifaces_;
 
-    //- Row offset of each region (0 = fluid, 1.. = solids) and the total,
-    //  on this rank
+    //- Row offset of each region (fluids, then solids) and the total, on
+    //  this rank
     labelList offset_;
     label n_;
     //- First global row of this rank, and the global row count (parallel:
@@ -187,22 +189,28 @@ class conjugateEnergy
 
     void matchInterfaces();
     void readHeatSources();
-    //- Region r's mesh and temperature (0 = fluid, s + 1 = solid s)
+    //- Region r's mesh and temperature (fluids first, then solids)
     const fvMesh& regionMesh(const label r) const
     {
-        return r == 0 ? fluid_ : solids_[r - 1];
+        return r < nFluid_ ? fluids_[r] : solids_[r - nFluid_];
     }
     volScalarField& regionT(const label r)
     {
-        return r == 0 ? Tf_ : Ts_[r - 1];
+        return r < nFluid_ ? Tfs_[r] : Ts_[r - nFluid_];
     }
     const volScalarField& regionT(const label r) const
     {
-        return r == 0 ? Tf_ : Ts_[r - 1];
+        return r < nFluid_ ? Tfs_[r] : Ts_[r - nFluid_];
     }
     //- The conductance of each side of every pair, indexed by pair: the
     //  fluid side's rhoCp*alphaEff*deltaCoeff, or a solid's constant one
-    tmp<scalarField> hAPairs(const interface& ifc, const volScalarField& alphaEff) const;
+    tmp<scalarField> hAPairs
+    (
+        const interface& ifc,
+        const UPtrList<const volScalarField>& alphaEffs
+    ) const;
+    //- Construct from the fluids (the solids come from solidRegions)
+    void construct(const dictionary& coupledDict);
     void buildPattern();
     //- Mark the end of a contribution segment (buildPattern)
     void endSegment(const size_t nContrib);
@@ -213,8 +221,8 @@ class conjugateEnergy
     //  straight into values_ / rhs_ in the order buildPattern recorded
     void assemble
     (
-        const surfaceScalarField& phi,
-        const volScalarField& alphaEff
+        const UPtrList<const surfaceScalarField>& phis,
+        const UPtrList<const volScalarField>& alphaEffs
     );
     //- Solid s's matrix in the original's terms: diag (raw), upper, source,
     //  and the internal/boundary coefficients of every patch
@@ -238,12 +246,30 @@ public:
         volScalarField& Tf,
         const dictionary& coupledDict
     );
+    //- Several fluid regions (each with its own rho*Cp), the solids from
+    //  coupledDict's solidRegions; interfaces fluid-solid or solid-solid
+    conjugateEnergy
+    (
+        const UPtrList<fvMesh>& fluids,
+        const UPtrList<volScalarField>& Tfs,
+        const scalarList& rhoCps,
+        const dictionary& coupledDict
+    );
 
     ~conjugateEnergy();
 
     //- Assemble, solve and distribute T over all regions; records the
     //  residual for residualControl like fvMatrix::solve does
     void solve(const surfaceScalarField& phi, const volScalarField& alphaEff);
+    //- The same for several fluids, each with its own flux and alphaEff;
+    //  returns the initial residual
+    scalar solve
+    (
+        const UPtrList<const surfaceScalarField>& phis,
+        const UPtrList<const volScalarField>& alphaEffs
+    );
+    //- Print the heat crossing each interface, in W, from region A to B
+    void reportInterfaceHeat(const UPtrList<const volScalarField>& alphaEffs) const;
 
     //- Report the largest T difference across each cyclic pair in every
     //  region. On a conformal cyclic the two sides must agree; a large value

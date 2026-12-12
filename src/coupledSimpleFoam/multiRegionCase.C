@@ -16,12 +16,15 @@ Foam::multiRegionCase::multiRegionCase()
     rho(1),
     Cp(1),
     mu(0),
-    Pr(0.71)
+    Pr(0.71),
+    hasPrt(false),
+    Prt(0.85)
 {}
 
 
 bool Foam::multiRegionCase::read(const Time& runTime)
 {
+    startName = runTime.name();
     if (!runTime.controlDict().found("regionSolvers"))
     {
         return false;
@@ -46,21 +49,33 @@ bool Foam::multiRegionCase::read(const Time& runTime)
             FatalErrorInFunction
                 << "regionSolvers: region " << iter().keyword()
                 << " uses the solver module " << module << "; coupledSimpleFoam"
-                << " runs one fluid (fluid or incompressibleFluid) region and"
-                << " any number of solid regions" << exit(FatalError);
+                << " runs fluid (fluid or incompressibleFluid) and solid"
+                << " regions" << exit(FatalError);
         }
     }
-    if (fluids.size() != 1)
+    if (fluids.empty())
     {
         FatalErrorInFunction
-            << "regionSolvers names " << fluids.size() << " fluid regions "
-            << fluids << "; coupledSimpleFoam solves one fluid region with"
-            << " its solids. Run a region on its own with -region <name>."
-            << exit(FatalError);
+            << "regionSolvers names no fluid region" << exit(FatalError);
     }
-    fluid = fluids[0];
+    this->fluids = fluids;
     solids = solidList;
     active = true;
+
+    Info<< "foamMultiRun case layout: fluid regions " << this->fluids
+        << ", solid regions " << solids << endl;
+    selectFluid(runTime, this->fluids[0]);
+    Info<< endl;
+
+    return true;
+}
+
+
+void Foam::multiRegionCase::selectFluid(const Time& runTime, const word& name)
+{
+    fluid = name;
+    thermoFluid = false;
+    hasPrt = false;
 
     const IOdictionary props
     (
@@ -98,17 +113,31 @@ bool Foam::multiRegionCase::read(const Time& runTime)
         thermoFluid = true;
     }
 
-    Info<< "foamMultiRun case layout: fluid region " << fluid
-        << ", solid regions " << solids << endl;
+    // Prt of the eddyDiffusivity model, when the case sets it
+    const IOobject ttIO
+    (
+        "thermophysicalTransport",
+        runTime.constant(),
+        fluid,
+        runTime,
+        IOobject::READ_IF_PRESENT,
+        IOobject::NO_WRITE,
+        false
+    );
+    const IOdictionary tt(ttIO);
+    if (tt.found("RAS") && tt.subDict("RAS").found("Prt"))
+    {
+        Prt = tt.subDict("RAS").lookup<scalar>("Prt");
+        hasPrt = true;
+    }
+
     if (thermoFluid)
     {
         Info<< "    " << fluid << ": rho " << rho << ", Cp " << Cp << ", mu "
-            << mu << ", Pr " << Pr << " (nu = mu/rho = " << mu/rho << ")"
-            << endl;
+            << mu << ", Pr " << Pr << " (nu = mu/rho = " << mu/rho << ")";
+        if (hasPrt) Info<< ", Prt " << Prt;
+        Info<< endl;
     }
-    Info<< endl;
-
-    return true;
 }
 
 
@@ -138,6 +167,11 @@ void Foam::multiRegionCase::setDefaults(dictionary& coupledDict) const
     {
         coupledDict.add("Pr", Pr);
         chosen.append("Pr " + Foam::name(Pr));
+    }
+    if (hasPrt && !coupledDict.found("Prt"))
+    {
+        coupledDict.add("Prt", Prt);
+        chosen.append("Prt " + Foam::name(Prt));
     }
     if (chosen.size())
     {
@@ -267,3 +301,38 @@ namespace Foam
 }
 
 // ************************************************************************* //
+
+
+void Foam::multiRegionCase::writeAlphat
+(
+    const fvMesh& mesh,
+    const volScalarField& nut
+) const
+{
+    const scalar prt = hasPrt ? Prt : 0.85;
+    const dimensionSet dimAlphat(1, -1, -1, 0, 0);
+    IOobject startIo
+    (
+        "alphat", startName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false
+    );
+    const IOobject io
+    (
+        "alphat", mesh.time().name(), mesh, IOobject::NO_READ, IOobject::NO_WRITE, false
+    );
+    autoPtr<volScalarField> alphat;
+    if (startIo.headerOk())
+    {
+        const volScalarField start(startIo, mesh);
+        alphat.reset(new volScalarField(io, start));
+    }
+    else
+    {
+        alphat.reset(new volScalarField(io, mesh, dimensionedScalar(dimAlphat, 0)));
+    }
+    alphat->primitiveFieldRef() = rho*nut.primitiveField()/prt;
+    forAll(alphat->boundaryField(), patchi)
+    {
+        alphat->boundaryFieldRef()[patchi] == rho*nut.boundaryField()[patchi]/prt;
+    }
+    alphat->write();
+}

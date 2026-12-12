@@ -2355,7 +2355,7 @@ option, a `controlDict` that has `regionSolvers` selects this mode:
 ```c++
 regionSolvers
 {
-    fluid   fluid;      // or incompressibleFluid: exactly one fluid region
+    fluid   fluid;      // or incompressibleFluid: one or more fluid regions
     metal   solid;      // any number of solid regions
     heater  solid;
 }
@@ -2373,6 +2373,7 @@ What is read, and what it becomes:
 | Case entry | Used as |
 |---|---|
 | `constant/<fluid>/physicalProperties` with `thermoType` | `equationOfState rhoConst` and `transport const` are required. rho, Cp (or Cv), mu and Pr give nu = mu/rho, `rhoCp` and `Pr`. Anything else (a perfect gas, Sutherland) stops the run, because this solver is incompressible with constant properties. |
+| `constant/<fluid>/thermophysicalTransport` | `Prt` from its `RAS` dictionary; otherwise `COUPLED Prt`, default 0.85. |
 | `0/<fluid>/p_rgh` | read in place of `p`, divided by rho. A fixed-value patch stays fixed-value; every other non-constraint patch (`fixedFluxPressure`, `calculated`) becomes zero-gradient. The log lists each mapping. |
 | `constant/<fluid>/g` | only to write `p = p_rgh + rho*(g & C)`; buoyancy is not modelled. |
 | `coupledTemperature` on `<a>_to_<b>` patches | the interfaces, between any two regions. A solid-solid interface is part of the same temperature system. `thicknessLayers`, `kappaLayers`, `qs`, `Qs`, `h` and radiation (`qr`) are refused. |
@@ -2381,8 +2382,23 @@ What is read, and what it becomes:
 
 `COUPLED` is optional. It gets `solveEnergy yes`, `solidRegions` from
 `regionSolvers`, and `rhoCp` and `Pr` from the fluid, unless it sets them
-itself. At each write it writes `p_rgh` and `p` in Pa, as `foamMultiRun` does,
-and `T` in every region.
+itself. At each write it writes `p_rgh` and `p` in Pa, `phi` as a mass flux
+(kg/s), `alphat` (rho nut / Prt, with the patch types of the case's own `alphat`)
+in a turbulent fluid, and `T` in every region, as `foamMultiRun` does, so OpenFOAM's own
+post-processing (`foamPostProcess -solver fluid -func wallHeatFlux`) and a
+`foamMultiRun` restart read the results. `phi` on disk is never read back: the
+flux is computed from U at the start.
+
+**Several fluid regions** (`shell` and `tube` in OpenFOAM's
+`shellAndTubeHeatExchanger`): with constant properties and no buoyancy the
+flow does not depend on T, so each fluid's flow is solved in turn to its own
+`residualControl`, then the temperature of every region, fluids and solids, is
+solved as one system, repeated until its initial residual is below
+`residualControl T` (default 1e-8, at most `nEnergyIterations`, default 20).
+Each fluid reads its own `COUPLED` dictionary; the first fluid's gives the
+temperature solve's settings. All regions are written once, at `endTime`.
+Interface faces are paired by OpenFOAM's `matchPoints`, so the two sides may be
+numbered differently; an unmatched face stops the run and names itself.
 
 The answer is the steady state that `foamMultiRun`'s transient run tends to.
 On OpenFOAM's `multiRegion/CHT/heatedDuct` (the
@@ -2394,6 +2410,11 @@ On OpenFOAM's `multiRegion/CHT/heatedDuct` (the
 
 The largest U difference, 1%, is in the inlet cells. There `foamMultiRun`'s
 `fixedFluxPressure` and this solver's zero-gradient p differ.
+
+On OpenFOAM's `multiRegion/CHT/shellAndTubeHeatExchanger` (two fluids, one
+solid, 1.13M cells) the heat exchanged agrees with `foamMultiRun` to 0.12%
+(10,626 W against 10,638 W). The local differences, and the timings, are in
+[`doc/CPU-HPC.md`](CPU-HPC.md) section 4.6.
 
 
 ## 10. Troubleshooting index

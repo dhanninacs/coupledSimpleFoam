@@ -123,6 +123,10 @@ class petscCoupledSolver
         //  loop calls solve() exactly once per iteration)
         label nSolves_;
 
+        //- Iterations of the last solve with a freshly built
+        //  preconditioner (caps the solves that reuse it)
+        label lastFreshIts_;
+
         //- True once the outer loop has pushed an adaptive relative
         //  tolerance, which also selects the initial-residual-relative KSP
         //  convergence test (see setRelTol and solve)

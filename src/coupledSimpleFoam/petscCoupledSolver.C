@@ -444,6 +444,7 @@ Foam::petscCoupledSolver::petscCoupledSolver(const dictionary& dict)
     reusePC_(dict.lookupOrDefault<bool>("reusePreconditioner", false)),
     pcReuseInterval_(dict.lookupOrDefault<label>("pcReuseInterval", 1)),
     nSolves_(0),
+    lastFreshIts_(-1),
     adaptiveRelTol_(false),
     // blockAMG unless the case gives its own petscOptions (which are
     // written for a PETSc preconditioner, fieldsplit by default)
@@ -795,14 +796,35 @@ Foam::label Foam::petscCoupledSolver::solve
     //
     // reusePreconditioner (freeze after the first build) is applied once at
     // setup and takes precedence, so this branch stays out of its way.
+    bool reusedPC = reusePC_ && nSolves_ > 0;
     if (!reusePC_ && pcReuseInterval_ > 1)
     {
         const bool rebuild = (nSolves_ % pcReuseInterval_ == 0);
 
         KSPSetReusePreconditioner(ksp, rebuild ? PETSC_FALSE : PETSC_TRUE);
+        reusedPC = !rebuild;
     }
 
     nSolves_++;
+
+    // The initial guess, kept for a retry with a fresh preconditioner.  A
+    // reused preconditioner that has gone stale shows it at once, so its
+    // solve gets at most 10x the iterations of the last fresh build (no
+    // fewer than 100) before the rebuild below
+    Vec s0 = nullptr;
+    if (reusedPC)
+    {
+        VecDuplicate(s, &s0);
+        VecCopy(s, s0);
+        if (lastFreshIts_ >= 0)
+        {
+            const label cap = min(maxIter_, max(label(100), 10*lastFreshIts_));
+            PetscReal rt, at, dt;
+            PetscInt mi;
+            KSPGetTolerances(ksp, &rt, &at, &dt, &mi);
+            KSPSetTolerances(ksp, rt, at, dt, static_cast<PetscInt>(cap));
+        }
+    }
 
     if (bamgPtr_)
     {
@@ -840,6 +862,44 @@ Foam::label Foam::petscCoupledSolver::solve
 
     PetscInt its = 0;
     KSPGetIterationNumber(ksp, &its);
+
+    // A preconditioner kept from an earlier matrix can fail where a fresh
+    // one does not (early outer iterations, while the flow is still far from
+    // its solution).  Rebuild it and solve again from the same initial guess;
+    // the next reuse window starts from this build.
+    if (reason < 0 && reusedPC)
+    {
+        Info<< "PETSc: solve with the reused preconditioner failed (reason "
+            << label(reason) << " after " << label(its) << " iterations);"
+            << " rebuilding it and solving again" << endl;
+        VecCopy(s0, s);
+        KSPSetReusePreconditioner(ksp, PETSC_FALSE);
+        {
+            PetscReal rt, at, dt;
+            PetscInt mi;
+            KSPGetTolerances(ksp, &rt, &at, &dt, &mi);
+            KSPSetTolerances(ksp, rt, at, dt, static_cast<PetscInt>(maxIter_));
+        }
+        KSPSolve(ksp, b, s);
+        if (reusePC_)
+        {
+            KSPSetReusePreconditioner(ksp, PETSC_TRUE);
+        }
+        nSolves_ = 1;
+        PetscInt its2 = 0;
+        KSPGetIterationNumber(ksp, &its2);
+        KSPGetConvergedReason(ksp, &reason);
+        its += its2;
+        lastFreshIts_ = its2;
+    }
+    else if (!reusedPC)
+    {
+        lastFreshIts_ = its;
+    }
+    if (s0)
+    {
+        VecDestroy(&s0);
+    }
 
     if (reason < 0)
     {

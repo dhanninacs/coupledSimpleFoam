@@ -126,6 +126,30 @@ else
 }
 volScalarField& p = pPtr();
 
+// A registered density field for a foamMultiRun fluid, so that boundary
+// conditions given as a mass flow rate (flowRateInletVelocity massFlowRate)
+// find rho as they do under foamMultiRun
+autoPtr<volScalarField> rhoFieldPtr;
+if (multiRegion.thermoFluid)
+{
+    rhoFieldPtr.reset
+    (
+        new volScalarField
+        (
+            IOobject
+            (
+                "rho",
+                runTime.name(),
+                mesh,
+                IOobject::NO_READ,
+                IOobject::NO_WRITE
+            ),
+            mesh,
+            rhoFluid
+        )
+    );
+}
+
 // p_rgh and p in Pa, for a foamMultiRun fluid region, at write times
 const uniformDimensionedVectorField gField
 (
@@ -140,34 +164,6 @@ const uniformDimensionedVectorField gField
     ),
     dimensionedVector(dimAcceleration, Zero)
 );
-auto writeMultiRegionPressure = [&]()
-{
-    if (!p_rghPtr.valid() || !runTime.writeTime())
-    {
-        return;
-    }
-    volScalarField& prgh = p_rghPtr();
-    prgh.primitiveFieldRef() = rhoFluid.value()*p.primitiveField();
-    forAll(prgh.boundaryField(), pi)
-    {
-        prgh.boundaryFieldRef()[pi] == rhoFluid.value()*p.boundaryField()[pi];
-    }
-    prgh.write();
-    volScalarField pPa
-    (
-        IOobject
-        (
-            "p",
-            runTime.name(),
-            mesh,
-            IOobject::NO_READ,
-            IOobject::NO_WRITE,
-            false
-        ),
-        prgh + rhoFluid*(gField & mesh.C())
-    );
-    pPa.write();
-};
 
 Info<< "Reading field U\n" << endl;
 volVectorField U
@@ -183,7 +179,63 @@ volVectorField U
     mesh
 );
 
-#include "createPhi.H"
+// The face flux: read if present, else computed from U.  A foamMultiRun
+// fluid region always computes it, since the phi on disk there is a mass
+// flux (kg/s), foamMultiRun's or this solver's own (written below)
+Info<< "Reading/calculating face flux field phi\n" << endl;
+surfaceScalarField phi
+(
+    IOobject
+    (
+        "phi",
+        runTime.name(),
+        mesh,
+        multiRegion.thermoFluid ? IOobject::NO_READ : IOobject::READ_IF_PRESENT,
+        IOobject::AUTO_WRITE
+    ),
+    fvc::flux(U)
+);
+
+// A foamMultiRun fluid region's phi is a mass flux (kg/s), as foamMultiRun
+// and its post-processing read it: the kinematic phi is not written, and
+// writeMultiRegionPressure() writes rho*phi in its place, with p_rgh and p
+if (multiRegion.thermoFluid)
+{
+    phi.writeOpt() = IOobject::NO_WRITE;
+}
+auto writeMultiRegionPressure = [&]()
+{
+    if (!p_rghPtr.valid() || !runTime.writeTime())
+    {
+        return;
+    }
+    volScalarField& prgh = p_rghPtr();
+    prgh.primitiveFieldRef() = rhoFluid.value()*p.primitiveField();
+    forAll(prgh.boundaryField(), pi)
+    {
+        prgh.boundaryFieldRef()[pi] == rhoFluid.value()*p.boundaryField()[pi];
+    }
+    prgh.write();
+    surfaceScalarField
+    (
+        IOobject("phi", runTime.name(), mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+        rhoFluid*phi
+    ).write();
+    volScalarField pPa
+    (
+        IOobject
+        (
+            "p",
+            runTime.name(),
+            mesh,
+            IOobject::NO_READ,
+            IOobject::NO_WRITE,
+            false
+        ),
+        prgh + rhoFluid*(gField & mesh.C())
+    );
+    pPa.write();
+};
 
 // Viscosity and momentum-transport models, constructed exactly as the stock
 // OpenFOAM 14 incompressibleFluid solver module constructs them

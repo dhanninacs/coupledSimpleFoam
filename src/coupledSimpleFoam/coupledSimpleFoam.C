@@ -144,51 +144,41 @@ using namespace Foam;
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
-int main(int argc, char *argv[])
+namespace
 {
-    #ifdef HAVE_AMGX
-    // Start CUDA (through AmgX) before anything else happens in the process:
-    // before OpenFOAM installs its signal handlers, reads the mesh or starts
-    // OpenMP threads, and while the address space is still empty. On one
-    // Windows Server 2025 host (driver 582.16) the driver's cuInit faulted
-    // when AmgX started it at the first linear solve (FoamWin issue #1).
-    // COUPLED_AMGX_LAZY=1 keeps the old start, at the first AmgX solve.
-    const char* lazy = std::getenv("COUPLED_AMGX_LAZY");
-    const bool amgxEarly = !(lazy && lazy[0] && lazy[0] != '0');
-    if (amgxEarly)
-    {
-        Foam::amgxCommon::acquire();
-    }
-    #endif
 
-    #include "addRegionOption.H"
-    #include "setRootCase.H"
-    #include "createTime.H"
-    // The mesh of -region <name> (the fluid region of a conjugate case); else,
-    // for a case laid out for foamMultiRun (regionSolvers in controlDict), its
-    // fluid region with its solids (multiRegionCase.H); else the default region.
-    Foam::multiRegionCase multiRegion;
-    Foam::word regionName(Foam::polyMesh::defaultRegion);
-    if (args.optionReadIfPresent("region", regionName))
-    {
-        Info<< "Create mesh " << regionName << " for time = "
-            << runTime.name() << nl << endl;
-    }
-    else if (multiRegion.read(runTime))
-    {
-        regionName = multiRegion.fluid;
-        Info<< "Create mesh " << regionName << " for time = "
-            << runTime.name() << nl << endl;
-    }
-    else
-    {
-        Info<< "Create mesh for time = " << runTime.name() << nl << endl;
-    }
-    Foam::fvMesh mesh
-    (
-        Foam::IOobject(regionName, runTime.name(), runTime, Foam::IOobject::MUST_READ)
-    );
+//- What the flow solve of one of several fluid regions hands to the
+//  temperature solve
+struct fluidFlowResult
+{
+    explicit fluidFlowResult(const Foam::scalar t)
+    :
+        finalTime(t),
+        iterations(0),
+        converged(false),
+        rhoCp(1)
+    {}
+    const Foam::scalar finalTime;
+    Foam::label iterations;
+    bool converged;
+    Foam::scalar rhoCp;
+    Foam::autoPtr<Foam::surfaceScalarField> phi;
+    Foam::autoPtr<Foam::volScalarField> alphaEff;
+};
 
+
+//- The whole solve of one fluid region (with its solids, when
+//  COUPLED/solidRegions names them).  flowOnly: one of several fluid regions,
+//  flow only, written at flowOnly->finalTime.
+void solveRegion
+(
+    Foam::argList& args,
+    Foam::Time& runTime,
+    Foam::fvMesh& mesh,
+    Foam::multiRegionCase& multiRegion,
+    fluidFlowResult* flowOnly
+)
+{
     // ------------------------------------------------------------ controls
     // Read before the fields, because COUPLED/solveEnergy decides whether the
     // temperature field is constructed at all.
@@ -202,6 +192,14 @@ int main(int argc, char *argv[])
     // A foamMultiRun case: energy on, its solids, and rhoCp and Pr from the
     // fluid's physical properties, unless COUPLED sets them
     multiRegion.setDefaults(coupledDict);
+    if (flowOnly)
+    {
+        // One of several fluid regions: its flow only. With constant
+        // properties and no buoyancy the flow does not depend on T; the
+        // temperature of every region is solved afterwards as one system.
+        coupledDict.set("solveEnergy", Switch(false));
+        coupledDict.remove("solidRegions");
+    }
 
     // ---------------------------------------------- case-aware defaults
     // Entries the case leaves out are chosen from the case, so a COUPLED
@@ -1407,8 +1405,11 @@ int main(int argc, char *argv[])
             Info<< nl << "COUPLED solution converged in " << iter
                 << " iterations" << nl << endl;
 
-            runTime.writeNow();
-            writeMultiRegionPressure();
+            if (!flowOnly)
+            {
+                runTime.writeNow();
+                writeMultiRegionPressure();
+            }
             runTime.functionObjects().execute();
 
             Info<< "ExecutionTime = " << runTime.elapsedCpuTime() << " s"
@@ -1907,15 +1908,20 @@ int main(int argc, char *argv[])
             }
         }
 
-        if (!transient && iter == nOuterIterations)
+        if (flowOnly)
+        {
+            // written once, at the end (multi-fluid driver)
+        }
+        else if (!transient && iter == nOuterIterations)
         {
             runTime.writeNow();
+            writeMultiRegionPressure();
         }
         else
         {
             runTime.write();
+            writeMultiRegionPressure();
         }
-        writeMultiRegionPressure();
 
         runTime.functionObjects().execute();
 
@@ -1928,11 +1934,51 @@ int main(int argc, char *argv[])
     {
         Info<< nl << "COUPLED did NOT converge within " << nOuterIterations
             << " outer iterations" << nl << endl;
-        if (iter == 0)
+        if (iter == 0 && !flowOnly)
         {
             runTime.writeNow();
             writeMultiRegionPressure();
         }
+    }
+
+    if (flowOnly)
+    {
+        // Write this fluid's flow at the common final time, and hand its
+        // flux and effective diffusivity to the temperature solve
+        runTime.setTime(flowOnly->finalTime, runTime.timeIndex());
+        runTime.writeNow();
+        writeMultiRegionPressure();
+        if (multiRegion.thermoFluid && mesh.foundObject<volScalarField>("nut"))
+        {
+            multiRegion.writeAlphat(mesh, momentumTransport->nut()());
+        }
+        flowOnly->iterations = iter;
+        flowOnly->converged = converged;
+        flowOnly->rhoCp = coupledDict.lookupOrDefault<scalar>("rhoCp", 1.0);
+        flowOnly->phi.reset
+        (
+            new surfaceScalarField
+            (
+                IOobject
+                (
+                    "phi", runTime.name(), mesh,
+                    IOobject::NO_READ, IOobject::NO_WRITE, false
+                ),
+                phi
+            )
+        );
+        flowOnly->alphaEff.reset
+        (
+            new volScalarField
+            (
+                IOobject
+                (
+                    "alphaEff", runTime.name(), mesh,
+                    IOobject::NO_READ, IOobject::NO_WRITE, false
+                ),
+                momentumTransport->nu()/Pr + momentumTransport->nut()/Prt
+            )
+        );
     }
 
     runTime.functionObjects().end();
@@ -1967,6 +2013,205 @@ int main(int argc, char *argv[])
             << mesh.boundary()[cyc.nbrPatchIndex()].name()
             << ": net flux " << net << ", max |phi + phi_nbr| = " << maxMismatch
             << " (max |phi| " << maxFlux << ")" << endl;
+    }
+
+}
+
+
+//- A foamMultiRun case with several fluid regions: each fluid's flow in
+//  turn, then the temperature of every region as one system
+void solveMultiFluid
+(
+    Foam::argList& args,
+    Foam::Time& runTime,
+    Foam::multiRegionCase& multiRegion
+)
+{
+    const wordList names(multiRegion.fluids);
+    const label nF = names.size();
+
+    Info<< "Several fluid regions " << names << ": the flow of each is solved"
+        << " in turn (constant properties, no buoyancy: the flow does not"
+        << " depend on T), then the temperature of every region as one"
+        << " system. Results are written at endTime ("
+        << runTime.endTime().value() << ")." << nl << endl;
+
+    const scalar startTime = runTime.value();
+    const label startIndex = runTime.timeIndex();
+    const scalar finalTime = runTime.endTime().value();
+
+    PtrList<fvMesh> meshes(nF);
+    PtrList<volScalarField> Ts(nF);
+    PtrList<fluidFlowResult> flows(nF);
+    forAll(names, f)
+    {
+        Info<< "Create mesh " << names[f] << " for time = "
+            << runTime.name() << nl << endl;
+        meshes.set
+        (
+            f,
+            new fvMesh
+            (
+                IOobject(names[f], runTime.name(), runTime, IOobject::MUST_READ)
+            )
+        );
+        Ts.set
+        (
+            f,
+            new volScalarField
+            (
+                IOobject
+                (
+                    "T", runTime.name(), meshes[f],
+                    IOobject::MUST_READ, IOobject::AUTO_WRITE
+                ),
+                meshes[f]
+            )
+        );
+    }
+
+    // The temperature system first: it reads the solid regions, which the
+    // fluids' mapped interface patches look up during the flow solve
+    dictionary energyDict
+    (
+        meshes[0].solution().found("COUPLED")
+      ? meshes[0].solution().subDict("COUPLED")
+      : dictionary::null
+    );
+    if (!energyDict.found("solidRegions"))
+    {
+        energyDict.add("solidRegions", multiRegion.solids);
+    }
+    scalarList rhoCps(nF, 1.0);
+    forAll(names, f)
+    {
+        multiRegion.selectFluid(runTime, names[f]);
+        rhoCps[f] = multiRegion.thermoFluid ? multiRegion.rho*multiRegion.Cp : 1.0;
+        if (meshes[f].solution().found("COUPLED"))
+        {
+            rhoCps[f] = meshes[f].solution().subDict("COUPLED")
+                .lookupOrDefault<scalar>("rhoCp", rhoCps[f]);
+        }
+    }
+    UPtrList<fvMesh> fluidMeshes(nF);
+    UPtrList<volScalarField> fluidTs(nF);
+    forAll(names, f)
+    {
+        fluidMeshes.set(f, &meshes[f]);
+        fluidTs.set(f, &Ts[f]);
+    }
+    conjugateEnergy energy(fluidMeshes, fluidTs, rhoCps, energyDict);
+
+    label maxIter = 0;
+    forAll(names, f)
+    {
+        Info<< "======== fluid region " << names[f] << ": flow" << nl << endl;
+        multiRegion.selectFluid(runTime, names[f]);
+        runTime.setTime(startTime, startIndex);
+        flows.set(f, new fluidFlowResult(finalTime));
+        solveRegion(args, runTime, meshes[f], multiRegion, &flows[f]);
+        flows[f].phi->checkIn();
+        maxIter = max(maxIter, flows[f].iterations);
+        Info<< "fluid region " << names[f] << ": flow "
+            << (flows[f].converged ? "converged" : "NOT converged") << " in "
+            << flows[f].iterations << " iterations" << nl << endl;
+    }
+
+    Info<< "======== temperature of all regions" << nl << endl;
+    runTime.setTime(finalTime, startIndex + maxIter);
+
+    UPtrList<const surfaceScalarField> phis(nF);
+    UPtrList<const volScalarField> alphaEffs(nF);
+    forAll(names, f)
+    {
+        phis.set(f, &flows[f].phi());
+        alphaEffs.set(f, &flows[f].alphaEff());
+    }
+
+    // The system is linear in T once the fluxes are fixed; repeat only for
+    // what each solve leaves behind (inletOutlet switching, non-orthogonal
+    // correction), until the initial residual is below the T target
+    scalar target = 1e-8;
+    if (energyDict.found("residualControl"))
+    {
+        target = energyDict.subDict("residualControl")
+            .lookupOrDefault<scalar>("T", target);
+    }
+    const label nEnergy =
+        energyDict.lookupOrDefault<label>("nEnergyIterations", 20);
+    label i = 0;
+    for (i = 1; i <= nEnergy; i++)
+    {
+        const scalar res0 = energy.solve(phis, alphaEffs);
+        if (res0 < target)
+        {
+            break;
+        }
+    }
+    Info<< nl << "temperature of all regions: "
+        << (i <= nEnergy ? "converged" : "NOT converged") << " in "
+        << min(i, nEnergy) << " solve(s) (initial residual target " << target
+        << ")" << endl;
+    energy.reportInterfaceHeat(alphaEffs);
+    energy.cyclicCheck();
+
+    runTime.writeNow();
+}
+
+} // End anonymous namespace
+
+
+int main(int argc, char *argv[])
+{
+    #ifdef HAVE_AMGX
+    // Start CUDA (through AmgX) before anything else happens in the process:
+    // before OpenFOAM installs its signal handlers, reads the mesh or starts
+    // OpenMP threads, and while the address space is still empty. On one
+    // Windows Server 2025 host (driver 582.16) the driver's cuInit faulted
+    // when AmgX started it at the first linear solve (FoamWin issue #1).
+    // COUPLED_AMGX_LAZY=1 keeps the old start, at the first AmgX solve.
+    const char* lazy = std::getenv("COUPLED_AMGX_LAZY");
+    const bool amgxEarly = !(lazy && lazy[0] && lazy[0] != '0');
+    if (amgxEarly)
+    {
+        Foam::amgxCommon::acquire();
+    }
+    #endif
+
+    #include "addRegionOption.H"
+    #include "setRootCase.H"
+    #include "createTime.H"
+    // The mesh of -region <name> (the fluid region of a conjugate case); else,
+    // for a case laid out for foamMultiRun (regionSolvers in controlDict), its
+    // fluid region with its solids (multiRegionCase.H); else the default region.
+    Foam::multiRegionCase multiRegion;
+    Foam::word regionName(Foam::polyMesh::defaultRegion);
+    if (args.optionReadIfPresent("region", regionName))
+    {
+        Info<< "Create mesh " << regionName << " for time = "
+            << runTime.name() << nl << endl;
+    }
+    else if (multiRegion.read(runTime) && multiRegion.fluids.size() > 1)
+    {
+        solveMultiFluid(args, runTime, multiRegion);
+    }
+    else if (multiRegion.active)
+    {
+        regionName = multiRegion.fluid;
+        Info<< "Create mesh " << regionName << " for time = "
+            << runTime.name() << nl << endl;
+    }
+    else
+    {
+        Info<< "Create mesh for time = " << runTime.name() << nl << endl;
+    }
+    if (!(multiRegion.active && multiRegion.fluids.size() > 1))
+    {
+    Foam::fvMesh mesh
+    (
+        Foam::IOobject(regionName, runTime.name(), runTime, Foam::IOobject::MUST_READ)
+    );
+    solveRegion(args, runTime, mesh, multiRegion, nullptr);
     }
 
     Info<< "End\n" << endl;

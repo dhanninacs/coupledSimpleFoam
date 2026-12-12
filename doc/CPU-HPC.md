@@ -100,7 +100,7 @@ The research and the baseline reorder the steps in the roadmap. New order, with 
 | 2 | **4.5b Parallel conjugate assembly** (done, section 4) | The same solve then runs on N ranks; no patch pair has to stay on one processor (the ESI limit) | cht on 8 ranks faster than `foamMultiRun` on 8 |
 | 3 | **4.4 Case-aware defaults** (done, section 4) | The cavity's 100 outer iterations; one recipe does not fit closed and through-flow cases | cavity converges in under 30 outer iterations with no hand tuning |
 | 4 | **4.3 CPU block AMG** (done, section 4) (port of gpuAMG, FP32 cycle inside FP64 Krylov) | 56-95% of every iteration is the p-U solve, and its scaling is the cap | p-U solve 2x faster than the fieldsplit recipe on 1 and 8 ranks |
-| 5 | **4.6 Multi-region** (one fluid region done, section 4), reading `foamMultiRun`'s layout | Builds on 4.5; monolithic is the consensus beyond two regions | a 3-region public case runs unchanged from `foamMultiRun`'s files |
+| 5 | **4.6 Multi-region** (done, section 4), reading `foamMultiRun`'s layout | Builds on 4.5; monolithic is the consensus beyond two regions | a 3-region public case runs unchanged from `foamMultiRun`'s files |
 | 6 | **4.2 Assembly**, MPI + OpenMP | Only 5-8% today; worth it once the solves shrink | assembly under 3% of an iteration |
 | 7 | **4.7 Small cases**, **4.8 cluster recipes** and a multi-node scaling run | Needs a cluster; the single-node baseline above is the reference | 1-4 node table in this file |
 
@@ -262,7 +262,7 @@ every rank count measured; before step 4.5 it was 2.5x slower on one core and co
 
 With no `-region`, a `controlDict` with `regionSolvers` now selects the conjugate mode:
 
-- one `fluid` region and any number of `solid` ones;
+- one or more `fluid` regions and any number of `solid` ones;
 - the fluid from its `thermoType` (`rhoConst` and `const` transport: rho, Cp, mu, Pr);
 - `p_rgh` in place of `p`;
 - `coupledTemperature` interfaces between any two regions, so a solid-solid interface joins the
@@ -271,7 +271,7 @@ With no `-region`, a `controlDict` with `regionSolvers` now selects the conjugat
 - `div(phi,h)` as the temperature convection scheme.
 
 It writes `p_rgh`, `p` and `T` as `foamMultiRun` does. `doc/USAGE.md` section 9.8 has the
-mapping. Several fluid regions (the roadmap's two-fluid case) are not done yet.
+mapping.
 
 Case: OpenFOAM 14's own `multiRegion/CHT/heatedDuct`, meshed by its `Allrun` and not changed.
 It has 124,800 cells: 40,560 water, 67,440 aluminium and 16,800 heater with 525 W, and one
@@ -302,6 +302,58 @@ lands further from its transient answer: 0.7 K and 2.7% in U.
 
 The heat crossing into the fluid equals the heater's 525 W to 4e-7, and the 4-rank run gives
 the same heat balance digit for digit.
+
+#### Several fluid regions
+
+With constant properties and no buoyancy the flow does not depend on T, so the fluids are solved
+one after another, each to its own `residualControl`, and then the temperature of every region
+is solved as one system. This is exact for these cases, not a partitioned approximation: no
+fluid's flow depends on another's except through T, and T is solved monolithically.
+
+Case: OpenFOAM 14's own `multiRegion/CHT/shellAndTubeHeatExchanger`, meshed by its `Allmesh` and
+not changed: 1,132,924 cells, `shell` 554,456, `tube` 343,124 and `solid` 235,344, kEpsilon in
+both fluids, `flowRateInletVelocity` inlets, `pressureInletOutletVelocity` outlets, 85,968 faces
+on the shell-solid interface, 65 degrees maximum non-orthogonality. The tutorial decomposes the
+mesh before it splits the regions, which leaves one rank with 141,569 tube cells and another
+with none, so both solvers ran on each region decomposed on its own (`decomposePar -allRegions`,
+scotch, 8 ranks). The machine was shared with another 8-rank job throughout, for both solvers
+alike, so the times compare with each other only:
+
+| | coupledSimpleFoam | `foamMultiRun`, steady |
+| --- | --- | --- |
+| Iterations | shell 208, tube 355, then 9 temperature solves | 1000: still 44 K from its own steady state; 500 more and still moving 2.4 K per 100 |
+| Wall time, 8 ranks | **1109 s**, converged | 1550 s for 1000, 2464 s for 1500 (not settled) |
+
+The AmgX build on one GPU (RTX 4000 Ada, serial) takes the same path: shell 208, tube 353, 9
+temperature solves, 10,625.6 W, with temperatures within 0.08 K of the 8-rank PETSc run (1830 s,
+on a machine shared with another job). gpuSimpleFoam's GPU-resident coupled mode runs the case
+unchanged as well (see its README).
+
+Against `foamMultiRun` restarted from this solver's answer and run 500 iterations further (it
+moves away from it, so the two steady states differ):
+
+- the heat exchanged agrees to 0.12%: 10,626 W shell to solid to tube here, 10,638 W there
+  (OpenFOAM's `wallHeatFlux` on both sides);
+- mean temperatures agree to 0.5 K in the shell, 0.01 K in the tube and 0.1 K in the solid;
+  rms differences are 2.7 K, 0.24 K and 0.68 K;
+- U agrees to 0.7% rms in both fluids.
+
+The largest differences are local. In the shell, T differs by up to 41 K in nearly stagnant
+pockets between baffles (|U| about 1 mm/s), where conduction and a very weak recirculation set
+the temperature; 3% of shell cells differ by more than 5 K. U differs most in the inlet jet,
+where the two solvers' recirculation turns opposite ways. Both point to a flow with more than
+one near-steady state there rather than to a modelling difference: the thermal boundary
+treatment (`alphat` = rho nut / Prt, `calculated`) is the same in both.
+
+Two fixes came out of this case:
+
+- **Stale preconditioner:** with `pcReuseInterval 8`, the shell's p-U solves diverged from the
+  second outer iteration (5000 iterations, `KSP_DIVERGED_ITS`); `pcReuseInterval 1` converged in
+  4. A solve that fails with a reused preconditioner is now repeated once with a fresh one, and
+  a reused one is given at most 10x the iterations of the last fresh solve before that happens.
+- **`phi` on disk:** a `foamMultiRun` fluid's `phi` is a mass flux. This solver wrote the volume
+  flux, which `foamPostProcess -solver fluid` and a `foamMultiRun` restart reject. It now writes
+  rho*phi, and never reads `phi` back in a `foamMultiRun` fluid.
 
 Parallel runs of this solver are not bit-reproducible: `stripChannel` on 4 ranks takes 35 or 36
 outer iterations and lands between 0.7928478 and 0.7928485, with and without this step. Serial

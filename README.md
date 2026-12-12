@@ -94,8 +94,8 @@ Nu = 7.54.
   [`doc/CPU-HPC.md`](doc/CPU-HPC.md) it is 4-7x faster than `foamMultiRun` on
   1, 4 and 8 cores.
 - **`foamMultiRun` cases, unchanged.** With no `-region`, a case whose
-  `controlDict` has `regionSolvers` (one `fluid` region, any number of `solid`
-  ones) runs as it is: the fluid from its `thermoType` (constant rho, Cp, mu,
+  `controlDict` has `regionSolvers` (one or more `fluid` regions, any number of
+  `solid` ones) runs as it is: the fluid from its `thermoType` (constant rho, Cp, mu,
   Pr), `p_rgh`, `coupledTemperature` interfaces between any two regions
   (solid-solid included), and `heatSource` fvModels in the solids. OpenFOAM's
   3-region `heatedDuct` tutorial is the [`foamMultiRunHeatedDuct`](tutorials/foamMultiRunHeatedDuct/)

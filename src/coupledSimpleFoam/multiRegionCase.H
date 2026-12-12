@@ -60,6 +60,8 @@ public:
     //- True when the case has regionSolvers and was run without -region
     bool active;
 
+    //- The fluid regions, and the one the properties below describe
+    wordList fluids;
     word fluid;
     wordList solids;
 
@@ -72,11 +74,21 @@ public:
     scalar mu;
     scalar Pr;
 
+    //- Prt from constant/<fluid>/thermophysicalTransport (RAS/Prt), if set
+    bool hasPrt;
+    scalar Prt;
+
+    //- The run's start time, where the case's own fields are
+    word startName;
+
     multiRegionCase();
 
     //- Read regionSolvers and the fluid's physical properties; false if
     //  the case has no regionSolvers
     bool read(const Time& runTime);
+
+    //- Make fluid region name the current one: read its properties
+    void selectFluid(const Time& runTime, const word& name);
 
     //- Add solveEnergy, solidRegions, rhoCp and Pr to the COUPLED
     //  dictionary unless it sets them, and print what was taken from where
@@ -85,6 +97,12 @@ public:
     //- The scheme name for the fluid's div(phi,T): div(phi,T) when the
     //  fvSchemes resolve it, else foamMultiRun's div(phi,h) when present
     static word TdivScheme(const fvMesh& mesh);
+
+    //- Write alphat = rho nut/Prt (kg/m/s) at the current time, so that
+    //  foamMultiRun's post-processing (wallHeatFlux) can read the result.
+    //  The case's own alphat at the start time gives the patch types when
+    //  it has one; otherwise every patch is calculated.
+    void writeAlphat(const fvMesh& mesh, const volScalarField& nut) const;
 };
 
 

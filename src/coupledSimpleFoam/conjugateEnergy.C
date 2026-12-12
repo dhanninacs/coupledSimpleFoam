@@ -5,6 +5,7 @@
 #include "conjugateEnergy.H"
 #include "multiRegionCase.H"
 #include "fvCellZone.H"
+#include "matchPoints.H"
 #include "cyclicFvPatch.H"
 
 #include <algorithm>
@@ -117,9 +118,10 @@ Foam::conjugateEnergy::conjugateEnergy
     const dictionary& coupledDict
 )
 :
-    fluid_(fluid),
-    Tf_(Tf),
-    rhoCp_(coupledDict.lookup<scalar>("rhoCp")),
+    fluids_(1),
+    Tfs_(1),
+    rhoCps_(1, coupledDict.lookup<scalar>("rhoCp")),
+    nFluid_(1),
     solverName_
     (
         coupledDict.lookupOrDefault<word>
@@ -142,7 +144,7 @@ Foam::conjugateEnergy::conjugateEnergy
             coupledDict.lookupOrDefault<word>("amgxSmoother", "GS")
         )
     ),
-    TdivScheme_(multiRegionCase::TdivScheme(fluid)),
+    TdivSchemes_(1, multiRegionCase::TdivScheme(fluid)),
     n_(0),
     patternBuilt_(false),
     seg_(0),
@@ -154,6 +156,71 @@ Foam::conjugateEnergy::conjugateEnergy
     timing_(coupledDict.lookupOrDefault<bool>("timing", false)),
     tSetup_(0),
     tKrylov_(0)
+{
+    fluids_.set(0, &fluid);
+    Tfs_.set(0, &Tf);
+    construct(coupledDict);
+}
+
+
+Foam::conjugateEnergy::conjugateEnergy
+(
+    const UPtrList<fvMesh>& fluids,
+    const UPtrList<volScalarField>& Tfs,
+    const scalarList& rhoCps,
+    const dictionary& coupledDict
+)
+:
+    fluids_(fluids.size()),
+    Tfs_(Tfs.size()),
+    rhoCps_(rhoCps),
+    nFluid_(fluids.size()),
+    solverName_
+    (
+        coupledDict.lookupOrDefault<word>
+        (
+            "conjugateSolver",
+#ifdef HAVE_PETSC
+            "PETSc"
+#else
+            "Eigen"
+#endif
+        )
+    ),
+    tolerance_(coupledDict.lookupOrDefault<scalar>("conjugateTolerance", 1e-10)),
+    maxIter_(coupledDict.lookupOrDefault<label>("conjugateMaxIter", 1000)),
+    smoother_
+    (
+        coupledDict.lookupOrDefault<word>
+        (
+            "conjugateSmoother",
+            coupledDict.lookupOrDefault<word>("amgxSmoother", "GS")
+        )
+    ),
+    TdivSchemes_(fluids.size()),
+    n_(0),
+    patternBuilt_(false),
+    seg_(0),
+    solidCached_(false),
+    amgx_(nullptr),
+    petscInitHere_(false),
+    petscA_(nullptr),
+    relTol_(coupledDict.lookupOrDefault<scalar>("conjugateRelTol", 0)),
+    timing_(coupledDict.lookupOrDefault<bool>("timing", false)),
+    tSetup_(0),
+    tKrylov_(0)
+{
+    forAll(fluids, f)
+    {
+        fluids_.set(f, const_cast<fvMesh*>(&fluids[f]));
+        Tfs_.set(f, const_cast<volScalarField*>(&Tfs[f]));
+        TdivSchemes_[f] = multiRegionCase::TdivScheme(fluids_[f]);
+    }
+    construct(coupledDict);
+}
+
+
+void Foam::conjugateEnergy::construct(const dictionary& coupledDict)
 {
     if (Pstream::parRun() && solverName_ != "PETSc")
     {
@@ -190,7 +257,7 @@ Foam::conjugateEnergy::conjugateEnergy
     Ts_.setSize(names.size());
     kappa_.setSize(names.size());
 
-    const Time& runTime = fluid_.time();
+    const Time& runTime = fluids_[0].time();
     forAll(names, s)
     {
         solids_.set
@@ -222,12 +289,16 @@ Foam::conjugateEnergy::conjugateEnergy
             << " cells, kappa = " << kappa_[s] << endl;
     }
 
-    offset_.setSize(names.size() + 1);
-    offset_[0] = 0;
-    n_ = fluid_.nCells();
+    offset_.setSize(nFluid_ + names.size());
+    n_ = 0;
+    forAll(fluids_, f)
+    {
+        offset_[f] = n_;
+        n_ += fluids_[f].nCells();
+    }
     forAll(solids_, s)
     {
-        offset_[s + 1] = n_;
+        offset_[nFluid_ + s] = n_;
         n_ += solids_[s].nCells();
     }
     {
@@ -240,8 +311,8 @@ Foam::conjugateEnergy::conjugateEnergy
     readHeatSources();
 
     Info<< "Conjugate energy: " << nGlobal_ << " cells in one system, "
-        << ifaces_.size() << " interface(s), rhoCp " << rhoCp_
-        << ", solver " << solverName_ << nl << endl;
+        << ifaces_.size() << " interface(s), " << nFluid_ << " fluid region(s)"
+        << " (rhoCp " << rhoCps_ << "), solver " << solverName_ << nl << endl;
 }
 
 
@@ -368,7 +439,7 @@ void Foam::conjugateEnergy::matchInterfaces()
         return label(-1);
     };
 
-    const label nRegions = solids_.size() + 1;
+    const label nRegions = nFluid_ + solids_.size();
     for (label ra = 0; ra < nRegions; ra++)
     {
         for (label rb = ra + 1; rb < nRegions; rb++)
@@ -391,6 +462,13 @@ void Foam::conjugateEnergy::matchInterfaces()
                     << " but region " << (pa < 0 ? mA.name() : mB.name())
                     << " has no " << (pa < 0 ? nameA : nameB)
                     << exit(FatalError);
+            }
+            if (rb < nFluid_)
+            {
+                FatalErrorInFunction
+                    << "interface " << nameA << " joins two fluid regions;"
+                    << " the conjugate solve takes fluid-solid and solid-solid"
+                    << " interfaces only" << exit(FatalError);
             }
             const fvPatch& pA = mA.boundary()[pa];
             const fvPatch& pB = mB.boundary()[pb];
@@ -418,29 +496,41 @@ void Foam::conjugateEnergy::matchInterfaces()
             const label startA = globalIndex(pA.size()).offset(Pstream::myProcNo());
             const label startB = globalIndex(pB.size()).offset(Pstream::myProcNo());
 
-            // Match by face centre: sort both sides lexicographically, pair
-            // in order, and check every pair.
-            auto order = [](const vectorField& c)
+            // Match by face centre, within a tenth of each face's size
+            // (OpenFOAM's matchPoints: robust to round-off in the centres,
+            // which a sort is not); every rank gets the same pairing
+            labelList aToB;
+            const scalarField tolA(0.1*sqrt(gMagSf));
+            if (!matchPoints(ca, cb, tolA, false, aToB) || min(aToB) < 0)
             {
-                std::vector<label> idx(c.size());
-                for (label i = 0; i < c.size(); i++) idx[i] = i;
-                std::sort
-                (
-                    idx.begin(), idx.end(),
-                    [&](label a, label b)
-                    {
-                        const scalar tol = 1e-9;
-                        if (std::abs(c[a].x() - c[b].x()) > tol) return c[a].x() < c[b].x();
-                        if (std::abs(c[a].y() - c[b].y()) > tol) return c[a].y() < c[b].y();
-                        return c[a].z() < c[b].z();
-                    }
-                );
-                return idx;
-            };
-            const std::vector<label> oa = order(ca);
-            const std::vector<label> ob = order(cb);
+                label bad = 0;
+                label nBad = 0;
+                scalar worst = 0;
+                forAll(aToB, k)
+                {
+                    if (aToB[k] >= 0) continue;
+                    if (nBad++ == 0) bad = k;
+                    scalar dmin = great;
+                    forAll(cb, j) dmin = min(dmin, mag(cb[j] - ca[k]));
+                    worst = max(worst, dmin/sqrt(gMagSf[k]));
+                }
+                Info<< "interface " << nameA << ": " << nBad << " of "
+                    << aToB.size() << " faces unmatched; worst nearest"
+                    << " distance " << worst << " face sizes" << endl;
+                FatalErrorInFunction
+                    << "interface " << nameA << ": the face at "
+                    << ca[bad] << " has no partner on " << nameB << " within "
+                    << tolA[bad] << "; the conjugate solve needs a conformal"
+                    << " interface" << exit(FatalError);
+            }
+            std::vector<label> oa(ca.size());
+            std::vector<label> ob(ca.size());
+            forAll(aToB, k)
+            {
+                oa[k] = k;
+                ob[k] = aToB[k];
+            }
 
-            const scalar span = ca.size() ? mag(max(ca) - min(ca)) : 0;
             const label np = ca.size();
             interface ifc;
             ifc.rA = ra;
@@ -451,7 +541,7 @@ void Foam::conjugateEnergy::matchInterfaces()
             ifc.pairB.setSize(np);
             ifc.gidA.resize(np);
             ifc.gidB.resize(np);
-            ifc.hA.setSize(ra == 0 ? 0 : np);
+            ifc.hA.setSize(ra < nFluid_ ? 0 : np);
             ifc.hB.setSize(np);
             ifc.magSf.setSize(np);
             DynamicList<label> aFace, aPair, bFace, bPair;
@@ -459,7 +549,7 @@ void Foam::conjugateEnergy::matchInterfaces()
             {
                 ifc.pairA[k] = oa[k];
                 ifc.pairB[k] = ob[k];
-                if (mag(ca[oa[k]] - cb[ob[k]]) > 1e-6*max(span, small))
+                if (mag(ca[oa[k]] - cb[ob[k]]) > tolA[oa[k]])
                 {
                     FatalErrorInFunction
                         << "interface " << nameA << ": face centres "
@@ -469,8 +559,8 @@ void Foam::conjugateEnergy::matchInterfaces()
                 }
                 ifc.gidA[k] = int(std::llround(gRowA[oa[k]]));
                 ifc.gidB[k] = int(std::llround(gRowB[ob[k]]));
-                if (ra > 0) ifc.hA[k] = kappa_[ra - 1]*gdA[oa[k]];
-                ifc.hB[k] = kappa_[rb - 1]*gdB[ob[k]];
+                if (ra >= nFluid_) ifc.hA[k] = kappa_[ra - nFluid_]*gdA[oa[k]];
+                ifc.hB[k] = kappa_[rb - nFluid_]*gdB[ob[k]];
                 ifc.magSf[k] = gMagSf[oa[k]];
                 if (oa[k] >= startA && oa[k] < startA + pA.size())
                 {
@@ -608,10 +698,13 @@ void Foam::conjugateEnergy::buildPattern()
             endSegment(rows.size());
         }
     };
-    region(fluid_, 0);
+    forAll(fluids_, f)
+    {
+        region(fluids_[f], offset_[f]);
+    }
     forAll(solids_, s)
     {
-        region(solids_[s], offset_[s + 1]);
+        region(solids_[s], offset_[nFluid_ + s]);
     }
     // Interfaces: the A rows of the pairs whose A face is here, then the B
     // rows of those whose B face is here
@@ -803,20 +896,21 @@ void Foam::conjugateEnergy::solidMatrix
 Foam::tmp<Foam::scalarField> Foam::conjugateEnergy::hAPairs
 (
     const interface& ifc,
-    const volScalarField& alphaEff
+    const UPtrList<const volScalarField>& alphaEffs
 ) const
 {
-    if (ifc.rA > 0)
+    if (ifc.rA >= nFluid_)
     {
         return tmp<scalarField>(new scalarField(ifc.hA));
     }
     // The fluid side: rhoCp*alphaEff*deltaCoeff of every interface face,
     // all ranks, then by pair
-    const fvPatch& pF = fluid_.boundary()[ifc.pA];
+    const label fl = ifc.rA;
+    const fvPatch& pF = fluids_[fl].boundary()[ifc.pA];
     const scalarField& dF = pF.deltaCoeffs();
-    const scalarField& aF = alphaEff.boundaryField()[ifc.pA];
+    const scalarField& aF = alphaEffs[fl].boundaryField()[ifc.pA];
     scalarField h(pF.size());
-    forAll(h, f) h[f] = rhoCp_*aF[f]*dF[f];
+    forAll(h, f) h[f] = rhoCps_[fl]*aF[f]*dF[f];
     const scalarField hAll(allFaces(h));
     tmp<scalarField> th(new scalarField(ifc.pairA.size()));
     scalarField& hp = th.ref();
@@ -827,8 +921,8 @@ Foam::tmp<Foam::scalarField> Foam::conjugateEnergy::hAPairs
 
 void Foam::conjugateEnergy::assemble
 (
-    const surfaceScalarField& phi,
-    const volScalarField& alphaEff
+    const UPtrList<const surfaceScalarField>& phis,
+    const UPtrList<const volScalarField>& alphaEffs
 )
 {
     // values_ from zero, then every contribution added in the order the
@@ -901,24 +995,27 @@ void Foam::conjugateEnergy::assemble
         }
     };
 
-    // Fluid: the same equation as the segregated path, in W/K.
+    // Fluids: the same equation as the segregated path, in W/K.
+    forAll(fluids_, f)
     {
+        volScalarField& Tf = Tfs_[f];
         fvScalarMatrix TEqn
         (
-            fvm::div(phi, Tf_, TdivScheme_) - fvm::laplacian(alphaEff, Tf_)
+            fvm::div(phis[f], Tf, TdivSchemes_[f])
+          - fvm::laplacian(alphaEffs[f], Tf)
         );
-        TEqn *= dimensionedScalar("rhoCp", dimless, rhoCp_);
+        TEqn *= dimensionedScalar("rhoCp", dimless, rhoCps_[f]);
         labelHashSet skip;
         for (const interface& ifc : ifaces_)
         {
-            if (ifc.rA == 0) skip.insert(ifc.pA);
+            if (ifc.rA == f) skip.insert(ifc.pA);
         }
         region
         (
             TEqn.diag(), TEqn.upper(),
             TEqn.hasLower() ? TEqn.lower() : TEqn.upper(),
             TEqn.source(), TEqn.internalCoeffs(), TEqn.boundaryCoeffs(),
-            fluid_, 0, skip
+            fluids_[f], offset_[f], skip
         );
     }
     forAll(solids_, s)
@@ -926,8 +1023,8 @@ void Foam::conjugateEnergy::assemble
         labelHashSet skip;
         for (const interface& ifc : ifaces_)
         {
-            if (ifc.rA == s + 1) skip.insert(ifc.pA);
-            if (ifc.rB == s + 1) skip.insert(ifc.pB);
+            if (ifc.rA == nFluid_ + s) skip.insert(ifc.pA);
+            if (ifc.rB == nFluid_ + s) skip.insert(ifc.pB);
         }
         // The solid's heat sources, in W per cell, on the right-hand side
         auto withSources = [&](const scalarField& source)
@@ -987,7 +1084,7 @@ void Foam::conjugateEnergy::assemble
                 TEqn.diag(), TEqn.upper(), TEqn.upper(),
                 withSources(TEqn.source())(),
                 TEqn.internalCoeffs(), TEqn.boundaryCoeffs(),
-                solids_[s], offset_[s + 1], skip
+                solids_[s], offset_[nFluid_ + s], skip
             );
         }
         else
@@ -1042,7 +1139,7 @@ void Foam::conjugateEnergy::assemble
             region
             (
                 diag, solidUpper_[s], solidUpper_[s], withSources(source)(),
-                ic, bc, mesh, offset_[s + 1], skip
+                ic, bc, mesh, offset_[nFluid_ + s], skip
             );
         }
     }
@@ -1051,7 +1148,7 @@ void Foam::conjugateEnergy::assemble
     // Interfaces: series conductance between the two cells of each pair.
     for (const interface& ifc : ifaces_)
     {
-        const scalarField hA(hAPairs(ifc, alphaEff));
+        const scalarField hA(hAPairs(ifc, alphaEffs));
         auto G = [&](label pair)
         {
             return ifc.magSf[pair]/(1.0/hA[pair] + 1.0/ifc.hB[pair]);
@@ -1110,7 +1207,10 @@ void Foam::conjugateEnergy::cyclicCheck() const
         }
     };
 
-    check(fluid_, Tf_, fluid_.name());
+    forAll(fluids_, f)
+    {
+        check(fluids_[f], Tfs_[f], fluids_[f].name());
+    }
     forAll(solids_, s)
     {
         check(solids_[s], Ts_[s], solids_[s].name());
@@ -1483,6 +1583,20 @@ void Foam::conjugateEnergy::solve
     const volScalarField& alphaEff
 )
 {
+    UPtrList<const surfaceScalarField> phis(1);
+    UPtrList<const volScalarField> alphaEffs(1);
+    phis.set(0, &phi);
+    alphaEffs.set(0, &alphaEff);
+    solve(phis, alphaEffs);
+}
+
+
+Foam::scalar Foam::conjugateEnergy::solve
+(
+    const UPtrList<const surfaceScalarField>& phis,
+    const UPtrList<const volScalarField>& alphaEffs
+)
+{
     typedef std::chrono::steady_clock clock;
     const clock::time_point t0 = clock::now();
     clock::time_point tMark = t0;
@@ -1503,19 +1617,21 @@ void Foam::conjugateEnergy::solve
     const double tPattern = lap();
 
     // Operators, straight into the CSR values (the scatter is inside)
-    assemble(phi, alphaEff);
+    assemble(phis, alphaEffs);
     const double tAssemble = lap();
 
     // Current temperatures as the initial guess.
+    forAll(fluids_, f)
     {
-        const label nf = fluid_.nCells();
-        const scalar* Tf = Tf_.primitiveField().cdata();
+        const label off = offset_[f];
+        const label nf = fluids_[f].nCells();
+        const scalar* Tf = Tfs_[f].primitiveField().cdata();
         #pragma omp parallel for schedule(static)
-        for (label i = 0; i < nf; i++) x_[i] = Tf[i];
+        for (label i = 0; i < nf; i++) x_[off + i] = Tf[i];
     }
     forAll(solids_, s)
     {
-        const label off = offset_[s + 1];
+        const label off = offset_[nFluid_ + s];
         const label ns = solids_[s].nCells();
         const scalar* Ts = Ts_[s].primitiveField().cdata();
         #pragma omp parallel for schedule(static)
@@ -1529,7 +1645,7 @@ void Foam::conjugateEnergy::solve
 #endif
     const double tScatter = lap();
 
-    solverPerformance perf(solverName_ + "Conjugate", Tf_.name());
+    solverPerformance perf(solverName_ + "Conjugate", Tfs_[0].name());
     scalar res0 = 0.0;
     scalar normFactor = 1.0;
     residual(res0, normFactor);
@@ -1552,18 +1668,20 @@ void Foam::conjugateEnergy::solve
     petscMatDestroy();
 #endif
     perf.print(Info);
-    Residuals<scalar>::append(fluid_, perf);
+    Residuals<scalar>::append(fluids_[0], perf);
 
     // Distribute, then the interface temperature onto both interface patches.
+    forAll(fluids_, f)
     {
-        scalar* Tf = Tf_.primitiveFieldRef().data();
-        const label nf = fluid_.nCells();
+        const label off = offset_[f];
+        scalar* Tf = Tfs_[f].primitiveFieldRef().data();
+        const label nf = fluids_[f].nCells();
         #pragma omp parallel for schedule(static)
-        for (label i = 0; i < nf; i++) Tf[i] = x_[i];
+        for (label i = 0; i < nf; i++) Tf[i] = x_[off + i];
     }
     forAll(solids_, s)
     {
-        const label off = offset_[s + 1];
+        const label off = offset_[nFluid_ + s];
         scalar* Ti = Ts_[s].primitiveFieldRef().data();
         const label ns = solids_[s].nCells();
         #pragma omp parallel for schedule(static)
@@ -1573,7 +1691,7 @@ void Foam::conjugateEnergy::solve
     {
         const fvPatch& pA = regionMesh(ifc.rA).boundary()[ifc.pA];
         const fvPatch& pB = regionMesh(ifc.rB).boundary()[ifc.pB];
-        const scalarField hA(hAPairs(ifc, alphaEff));
+        const scalarField hA(hAPairs(ifc, alphaEffs));
         const scalarField Ta(allFaces(scalarField(regionT(ifc.rA).primitiveField(), pA.faceCells())));
         const scalarField Tb(allFaces(scalarField(regionT(ifc.rB).primitiveField(), pB.faceCells())));
         auto Tw = [&](label k)
@@ -1589,7 +1707,10 @@ void Foam::conjugateEnergy::solve
         regionT(ifc.rA).boundaryFieldRef()[ifc.pA] == tA;
         regionT(ifc.rB).boundaryFieldRef()[ifc.pB] == tB;
     }
-    Tf_.correctBoundaryConditions();
+    forAll(Tfs_, f)
+    {
+        Tfs_[f].correctBoundaryConditions();
+    }
     forAll(Ts_, s)
     {
         Ts_[s].correctBoundaryConditions();
@@ -1609,7 +1730,36 @@ void Foam::conjugateEnergy::solve
             << " total " << std::chrono::duration<double>(tMark - t0).count()
             << endl;
     }
+
+    return res0;
 }
+
+
+void Foam::conjugateEnergy::reportInterfaceHeat
+(
+    const UPtrList<const volScalarField>& alphaEffs
+) const
+{
+    for (const interface& ifc : ifaces_)
+    {
+        const fvPatch& pA = regionMesh(ifc.rA).boundary()[ifc.pA];
+        const fvPatch& pB = regionMesh(ifc.rB).boundary()[ifc.pB];
+        const scalarField hA(hAPairs(ifc, alphaEffs));
+        const scalarField Ta(allFaces(scalarField(regionT(ifc.rA).primitiveField(), pA.faceCells())));
+        const scalarField Tb(allFaces(scalarField(regionT(ifc.rB).primitiveField(), pB.faceCells())));
+        // Every rank holds all pairs: sum them once, on any rank
+        scalar Q = 0;
+        forAll(ifc.pairA, k)
+        {
+            const scalar G = ifc.magSf[k]/(1.0/hA[k] + 1.0/ifc.hB[k]);
+            Q += G*(Ta[ifc.pairA[k]] - Tb[ifc.pairB[k]]);
+        }
+        Info<< "conjugate interface heat: " << pA.name() << ": " << Q
+            << " W from " << regionMesh(ifc.rA).name() << " to "
+            << regionMesh(ifc.rB).name() << endl;
+    }
+}
+
 
 
 // ************************************************************************* //
