@@ -2380,8 +2380,10 @@ void solveMultiFluid
         petscScope() : own(petscHold()) {}
         ~petscScope() { petscRelease(own); }
     } petscKeep;
-    Info<< "PETSc held for every fluid region" << nl << endl;
 #endif
+    // Printed by every build (with or without PETSc), so a launcher can tell
+    // this program from one without the fix by its text.
+    Info<< "PETSc (when built in) held for every fluid region" << nl << endl;
 
     const wordList names(multiRegion.fluids);
     const label nF = names.size();
