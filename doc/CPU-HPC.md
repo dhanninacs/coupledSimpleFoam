@@ -101,7 +101,7 @@ The research and the baseline reorder the steps in the roadmap. New order, with 
 | 3 | **4.4 Case-aware defaults** (done, section 4) | The cavity's 100 outer iterations; one recipe does not fit closed and through-flow cases | cavity converges in under 30 outer iterations with no hand tuning |
 | 4 | **4.3 CPU block AMG** (done, section 4) (port of gpuAMG, FP32 cycle inside FP64 Krylov) | 56-95% of every iteration is the p-U solve, and its scaling is the cap | p-U solve 2x faster than the fieldsplit recipe on 1 and 8 ranks |
 | 5 | **4.6 Multi-region** (done, section 4), reading `foamMultiRun`'s layout | Builds on 4.5; monolithic is the consensus beyond two regions | a 3-region public case runs unchanged from `foamMultiRun`'s files |
-| 6 | **4.2 Assembly**, MPI + OpenMP | Only 5-8% today; worth it once the solves shrink | assembly under 3% of an iteration |
+| 6 | **4.2 Assembly**, MPI + OpenMP (done, section 4; the 3% target not met) | Only 5-8% today; worth it once the solves shrink | assembly under 3% of an iteration |
 | 7 | **4.7 Small cases**, **4.8 cluster recipes** and a multi-node scaling run | Needs a cluster; the single-node baseline above is the reference | 1-4 node table in this file |
 
 Every step re-runs `bench_cpu.sh` and adds its rows here, so each claim stays measured.
@@ -358,3 +358,54 @@ Two fixes came out of this case:
 Parallel runs of this solver are not bit-reproducible: `stripChannel` on 4 ranks takes 35 or 36
 outer iterations and lands between 0.7928478 and 0.7928485, with and without this step. Serial
 runs are bit-reproducible.
+
+### 4.2 Cheaper iterations
+
+Where an outer iteration goes now, measured with `timing yes` on the 512k-cell cavity (bare
+`COUPLED`, PETSc and the CPU block AMG, 15 outer iterations, the last 13 averaged) and with
+PETSc's `-log_view`:
+
+| Part | 1 rank | 8 ranks |
+| --- | ---: | ---: |
+| OpenFOAM operators (`fvm::div`, `divDevSigma`, `grad(p)`, `Df`) | 0.62 s, 13% | 0.21 s, 12% |
+| Our assembly | 0.25 s, 5% | 0.066 s, 4% |
+| Residuals before the solve | 0.42 s, 9% | 0.17 s, 10% |
+| The p-U solve, PETSc's matrix fill included | 3.5 s, 72% | 1.25 s, 73% |
+
+Inside the solve, at 1 rank: PETSc's matrix fill from our entries (`MatSetValuesCOO`) 0.33 s, the
+block AMG preconditioner 1.6 s, and the Krylov method's matrix-vector products 0.77 s. Most of what
+the roadmap listed for 4.2 was already in place: the face loops are OpenMP-threaded, and PETSc
+gets the pattern once (`MatSetPreallocationCOO`) and only values after that. Two changes paid:
+
+- **Each cell's own block written once.** The pressure-gradient and continuity loops wrote the
+  diagonal-block entries of both cells on every internal face, so each cell's own block came in
+  six or more pieces. Those duplicates were 40% of the 51M entries on this mesh, and every
+  consumer copied, sorted and summed them again: PETSc's matrix fill, the residual's row-ordered
+  copy, and the block AMG's fill. The face loops now write only the neighbour blocks, and a
+  threaded loop over cells sums each cell's own block over its faces and writes it once: 35M
+  entries.
+- **One pass for the parallel residual.** In parallel, the residual took two passes over the
+  entries and a hash-table lookup for every entry pointing at another rank's cell, plus a scan of
+  all entries for missing values. Off-rank columns are now numbered once, with the pattern, and
+  the residual reads them from one array in the same single pass the serial run uses.
+
+The same cavity, the old and new solver run one after the other twice, while an unrelated 8-rank
+job shared the machine (seconds per outer iteration, mean of the two rounds):
+
+| | 1 rank, before | after | 8 ranks, before | after |
+| --- | ---: | ---: | ---: | ---: |
+| Whole iteration | 4.87 | **4.58** (-6%) | 1.72 | **1.58** (-8%) |
+| Residuals | 0.42 | 0.29 | 0.17 | 0.10 |
+| Assembly | 0.25 | 0.22 | 0.066 | 0.056 |
+
+Every tutorial gives the same outer iterations and the same printed results, serial and on 4
+ranks. The 3% target is not met: assembly is still 5% at one rank. What is left there is writing
+each entry's row and column again every iteration although the pattern never changes; freezing
+the pattern after the first iteration would remove two of the three writes, for about 2% more.
+PETSc's 4x4 block matrix format (`-mat_type baij`) was tried and rejected: its matrix fill took
+38 s instead of 4.9 s over 15 iterations, and its products were slower too.
+
+On the heated duct (512k cells, `solveEnergy yes`), 64% of each iteration is the temperature
+solve. That is the benchmark case's own setting, `PBiCGStab` DILU to tolerance 1e-12 with
+`relTol 0` (84-143 iterations each time), which `foamRun` pays as well. A steady run needs only
+`relTol 0.01` to 0.1 there.

@@ -6,7 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- Outer iterations are 6-8% faster (512k-cell cavity, 1 and 8 ranks). Each cell's own block of
+  the p-U system is written once instead of once per face, which cut the entries from 51M to
+  35M, and the residual takes a single pass in parallel too, with off-rank values looked up once
+  per column instead of once per entry (`doc/CPU-HPC.md` section 4.2).
+
 ### Fixed
+
+- `Allwmake`, `Allclean`, `Allrun` and the tutorial and benchmark scripts are executable in the
+  repository, so `./Allwmake` and `./Allrun` work on a fresh clone.
 
 - A PETSc p-U solve that fails with a reused preconditioner (`pcReuseInterval`) is repeated once
   with a fresh one, and a reused one gets at most 10x the iterations of the last fresh solve. The

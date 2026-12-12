@@ -121,6 +121,13 @@ class coupledLinearSystem
         mutable List<scalar> valsByRow_;
         mutable bool valsStale_;
 
+        //- Parallel runs: each row-ordered column as an index into
+        //  [local x, remote x] (built with the pattern), the off-rank
+        //  global columns in that order, and the work array
+        mutable List<label> colsExt_;
+        mutable List<label> remoteCols_;
+        mutable scalarField xExt_;
+
         void groupByRow() const;
         void gatherValues() const;
 
@@ -250,6 +257,17 @@ public:
             bool multiplyBoth
             (
                 const scalarField& xLocal,
+                const FixedList<scalar, 4>& xRef,
+                scalarField& result,
+                scalarField& resultRef
+            ) const;
+
+            //- Both products in one pass in any run, parallel included: the
+            //  off-rank values are looked up once per column, not per entry
+            void multiplyBoth
+            (
+                const scalarField& xLocal,
+                const Map<scalar>& xRemote,
                 const FixedList<scalar, 4>& xRef,
                 scalarField& result,
                 scalarField& resultRef

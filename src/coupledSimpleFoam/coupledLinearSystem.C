@@ -96,6 +96,29 @@ void Foam::coupledLinearSystem::groupByRow() const
     {
         colsByRow_[q] = cols_[rowOrder_[q]];
     }
+
+    // Off-rank columns, numbered after the local rows in ascending order
+    {
+        Map<label> remoteIndex;
+        DynamicList<label> remote;
+        forAll(colsByRow_, q)
+        {
+            const label c = colsByRow_[q];
+            if (!ownRow(c) && !remoteIndex.found(c))
+            {
+                remoteIndex.insert(c, remote.size());
+                remote.append(c);
+            }
+        }
+        remoteCols_.transfer(remote);
+        colsExt_.setSize(colsByRow_.size());
+        forAll(colsByRow_, q)
+        {
+            const label c = colsByRow_[q];
+            colsExt_[q] =
+                ownRow(c) ? c - rowStart_ : nLocalRows_ + remoteIndex[c];
+        }
+    }
     valsStale_ = true;
 }
 
@@ -278,6 +301,56 @@ bool Foam::coupledLinearSystem::multiplyBoth
     }
 
     return true;
+}
+
+
+void Foam::coupledLinearSystem::multiplyBoth
+(
+    const scalarField& xLocal,
+    const Map<scalar>& xRemote,
+    const FixedList<scalar, 4>& xRef,
+    scalarField& result,
+    scalarField& resultRef
+) const
+{
+    if (multiplyBoth(xLocal, xRef, result, resultRef))
+    {
+        return;
+    }
+
+    result.setSize(nLocalRows_);
+    resultRef.setSize(nLocalRows_);
+    groupByRow();
+    gatherValues();
+
+    xExt_.setSize(nLocalRows_ + remoteCols_.size());
+    SubList<scalar>(xExt_, nLocalRows_) = xLocal;
+    forAll(remoteCols_, j)
+    {
+        const label c = remoteCols_[j];
+        if (!xRemote.found(c))
+        {
+            FatalErrorInFunction
+                << "No value available for off-rank column " << c
+                << exit(FatalError);
+        }
+        xExt_[nLocalRows_ + j] = xRemote[c];
+    }
+
+    #pragma omp parallel for schedule(static)
+    for (label i = 0; i < nLocalRows_; i++)
+    {
+        scalar s = 0.0;
+        scalar sRef = 0.0;
+        for (label q = rowFirst_[i]; q < rowFirst_[i + 1]; q++)
+        {
+            const scalar v = valsByRow_[q];
+            s += v*xExt_[colsExt_[q]];
+            sRef += v*xRef[colsByRow_[q] % blockSize_];
+        }
+        result[i] = s;
+        resultRef[i] = sRef;
+    }
 }
 
 

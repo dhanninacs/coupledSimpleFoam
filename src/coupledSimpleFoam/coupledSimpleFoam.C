@@ -640,11 +640,7 @@ void solveRegion
             }
         }
 
-        if (!sys.multiplyBoth(xv, xRef, Ax, AxRef))
-        {
-            sys.multiply(xv, xRemote, Ax);
-            sys.multiplyUniform(xRef, AxRef);
-        }
+        sys.multiplyBoth(xv, xRemote, xRef, Ax, AxRef);
 
         FixedList<scalar, 4> num(0.0);
         FixedList<scalar, 4> den(0.0);
@@ -1127,7 +1123,11 @@ void solveRegion
             // ---- implicit pressure gradient, internal faces
             //      row(u_P) += Sf.c*(w p_P + (1-w) p_N); row(u_N) -= same
             {
-                const label k0 = sys.extend(4*nS*nIntFaces);
+                // Off-diagonal blocks only.  Each cell's own block is summed
+                // over its faces below and written once: written per face,
+                // those duplicates were 40% of all entries, each copied,
+                // sorted and summed again downstream.
+                const label k0 = sys.extend(2*nS*nIntFaces);
 
                 #pragma omp parallel for schedule(static)
                 for (label facei = 0; facei < nIntFaces; facei++)
@@ -1136,22 +1136,20 @@ void solveRegion
                     const label rN = blockSize*gCell[nei[facei]];
                     const scalar wf = w[facei];
                     const vector& Sff = Sf[facei];
-                    label k = k0 + 4*nS*facei;
+                    label k = k0 + 2*nS*facei;
 
                     for (label j = 0; j < nS; j++)
                     {
                         const label c = solvedC[j];
-                        sys.set(k++, rO + c, rO + 3,  Sff[c]*wf);
                         sys.set(k++, rO + c, rN + 3,  Sff[c]*(1.0 - wf));
                         sys.set(k++, rN + c, rO + 3, -Sff[c]*wf);
-                        sys.set(k++, rN + c, rN + 3, -Sff[c]*(1.0 - wf));
                     }
                 }
             }
 
             // ---- continuity rows, internal faces
             {
-                const label k0 = sys.extend((4*nS + 4)*nIntFaces);
+                const label k0 = sys.extend((2*nS + 2)*nIntFaces);
 
                 #pragma omp parallel for schedule(static)
                 for (label facei = 0; facei < nIntFaces; facei++)
@@ -1160,23 +1158,63 @@ void solveRegion
                     const label rN = blockSize*gCell[nei[facei]];
                     const scalar wf = w[facei];
                     const vector& Sff = Sf[facei];
-                    label k = k0 + (4*nS + 4)*facei;
+                    label k = k0 + (2*nS + 2)*facei;
 
                     const scalar Cf = Df[facei]*magSf[facei]*nodc[facei];
 
                     for (label j = 0; j < nS; j++)
                     {
                         const label c = solvedC[j];
-                        sys.set(k++, rO + 3, rO + c,  wf*Sff[c]);
                         sys.set(k++, rO + 3, rN + c,  (1.0 - wf)*Sff[c]);
                         sys.set(k++, rN + 3, rO + c, -wf*Sff[c]);
-                        sys.set(k++, rN + 3, rN + c, -(1.0 - wf)*Sff[c]);
                     }
 
-                    sys.set(k++, rO + 3, rO + 3,  Cf);
                     sys.set(k++, rO + 3, rN + 3, -Cf);
                     sys.set(k++, rN + 3, rO + 3, -Cf);
-                    sys.set(k++, rN + 3, rN + 3,  Cf);
+                }
+
+                // Each cell's own block from its internal faces, summed per
+                // cell (no write conflicts between threads) and written
+                // once: the velocity-pressure and pressure-velocity entries
+                // of each solved component and the Rhie-Chow pressure
+                // diagonal.
+                const cellList& cellFaces = mesh.cells();
+                const label kc = sys.extend((2*nS + 1)*nCells);
+
+                #pragma omp parallel for schedule(static)
+                for (label celli = 0; celli < nCells; celli++)
+                {
+                    vector up(Zero);    // velocity rows, pressure column
+                    vector pu(Zero);    // pressure row, velocity columns
+                    scalar pp = 0;
+
+                    for (const label facei : cellFaces[celli])
+                    {
+                        if (facei >= nIntFaces) continue;
+                        const scalar wf = w[facei];
+                        const vector& Sff = Sf[facei];
+                        if (own[facei] == celli)
+                        {
+                            up += Sff*wf;
+                            pu += wf*Sff;
+                        }
+                        else
+                        {
+                            up -= Sff*(1.0 - wf);
+                            pu -= (1.0 - wf)*Sff;
+                        }
+                        pp += Df[facei]*magSf[facei]*nodc[facei];
+                    }
+
+                    const label r0 = blockSize*gCell[celli];
+                    label k = kc + (2*nS + 1)*celli;
+                    for (label j = 0; j < nS; j++)
+                    {
+                        const label c = solvedC[j];
+                        sys.set(k++, r0 + c, r0 + 3, up[c]);
+                        sys.set(k++, r0 + 3, r0 + c, pu[c]);
+                    }
+                    sys.set(k++, r0 + 3, r0 + 3, pp);
                 }
 
                 // lagged Rhie-Chow source: two faces may share a row
