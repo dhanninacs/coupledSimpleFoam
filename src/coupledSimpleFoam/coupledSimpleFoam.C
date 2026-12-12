@@ -102,6 +102,7 @@ Description
 #include <cmath>
 #include <chrono>
 #include <string>
+#include <functional>
 
 // OpenFOAM 14 no longer ships the fvCFD.H umbrella header
 #include "argList.H"
@@ -134,6 +135,7 @@ Description
 #include "dlLibraryTable.H"
 #include "fvCellZone.H"
 #include "coupledLinearSystem.H"
+#include "petscCoupledSolver.H"
 #include "conjugateEnergy.H"
 #include "multiRegionCase.H"
 #include "uniformDimensionedFields.H"
@@ -170,6 +172,16 @@ struct fluidFlowResult
     Foam::scalar rhoCp;
     Foam::autoPtr<Foam::surfaceScalarField> phi;
     Foam::autoPtr<Foam::volScalarField> alphaEff;
+
+    // A transient run with several fluids: solveRegion sets the region up,
+    // fills these in and calls next(), which sets up the next fluid or, after
+    // the last, runs the common time loop calling step() of every fluid; the
+    // regions' state lives in their solveRegion frames until it returns.
+    std::function<void()> next;
+    std::function<void()> step;
+    std::function<void()> writeExtra;
+    std::function<Foam::tmp<Foam::volScalarField>()> alphaEffFn;
+    const Foam::surfaceScalarField* phiPtr = nullptr;
 };
 
 
@@ -440,12 +452,6 @@ void solveRegion
     scalar ddtPhiCoeff = -1;    // < 0: OpenFOAM's 1 - min(|phiCorr|/|phi|, 1)
     if (transient)
     {
-        if (flowOnly)
-        {
-            FatalErrorInFunction
-                << "transient p-U is not implemented yet for several fluid"
-                << " regions" << exit(FatalError);
-        }
         {
             ITstream& is = mesh.schemes().ddt("ddt(U)");
             ddtSchemeName = word(is);
@@ -1006,22 +1012,42 @@ void solveRegion
 
     label corr = 0;     // outer corrector within the time step (transient)
 
-    while (true)
+    // One of several fluids in a transient: the multi-fluid driver owns the
+    // time loop and calls this region's steps
+    const bool driven = flowOnly && transient;
+    if (flowOnly && flowOnly->next && !transient)
     {
-        if (transient)
+        FatalErrorInFunction
+            << "region " << mesh.name() << ": in a transient run with several"
+            << " fluid regions, every fluid's COUPLED needs transient yes"
+            << exit(FatalError);
+    }
+
+    // One outer iteration (steady) or outer corrector (transient); false
+    // when the run is over
+    auto stepBody = [&]() -> bool
+    {
+        if (driven)
+        {
+            if (corr >= nOuterCorrectors)
+            {
+                corr = 0;
+            }
+        }
+        else if (transient)
         {
             if (corr == 0 || corr >= nOuterCorrectors)
             {
                 if (!runTime.run())
                 {
-                    break;
+                    return false;
                 }
                 corr = 0;
             }
         }
         else if (iter >= nOuterIterations)
         {
-            break;
+            return false;
         }
         iter++;
         sectionTimer("energy+rest");
@@ -1031,7 +1057,7 @@ void solveRegion
         }
         timerLine.clear();
         timerLast = std::chrono::steady_clock::now();
-        if (!transient || corr == 0)
+        if (!driven && (!transient || corr == 0))
         {
             runTime++;
 
@@ -1731,7 +1757,7 @@ void solveRegion
                 << "  ClockTime = " << runTime.elapsedClockTime() << " s"
                 << nl << endl;
 
-            break;
+            return false;
         }
 
         sectionTimer("residuals");
@@ -2260,14 +2286,52 @@ void solveRegion
             writeMultiRegionPressure();
         }
 
-        if (finalCorr)
+        if (finalCorr && !driven)
         {
             runTime.functionObjects().execute();
         }
 
-        Info<< "ExecutionTime = " << runTime.elapsedCpuTime() << " s"
-            << "  ClockTime = " << runTime.elapsedClockTime() << " s"
-            << nl << endl;
+        if (!driven)
+        {
+            Info<< "ExecutionTime = " << runTime.elapsedCpuTime() << " s"
+                << "  ClockTime = " << runTime.elapsedClockTime() << " s"
+                << nl << endl;
+        }
+        return true;
+    };
+
+    if (driven)
+    {
+        flowOnly->phiPtr = &phi;
+        flowOnly->alphaEffFn = [&]()
+        {
+            return tmp<volScalarField>
+            (
+                new volScalarField
+                (
+                    IOobject
+                    (
+                        "alphaEff", runTime.name(), mesh,
+                        IOobject::NO_READ, IOobject::NO_WRITE, false
+                    ),
+                    momentumTransport->nu()/Pr + momentumTransport->nut()/Prt
+                )
+            );
+        };
+        flowOnly->step = [&]()
+        {
+            do
+            {
+                stepBody();
+            } while (corr < nOuterCorrectors);
+        };
+        flowOnly->writeExtra = [&]() { writeMultiRegionPressure(); };
+        flowOnly->next();
+        converged = true;
+    }
+    else
+    {
+        while (stepBody()) {}
     }
 
     if (!transient && !converged)
@@ -2281,7 +2345,14 @@ void solveRegion
         }
     }
 
-    if (flowOnly)
+    if (driven)
+    {
+        if (multiRegion.thermoFluid && mesh.foundObject<volScalarField>("nut"))
+        {
+            multiRegion.writeAlphat(mesh, momentumTransport->nut()());
+        }
+    }
+    else if (flowOnly)
     {
         // Write this fluid's flow at the common final time, and hand its
         // flux and effective diffusivity to the temperature solve
@@ -2440,7 +2511,84 @@ void solveMultiFluid
         fluidMeshes.set(f, &meshes[f]);
         fluidTs.set(f, &Ts[f]);
     }
+#ifdef HAVE_PETSC
+    // PETSc stays up until every fluid's solver and the temperature system
+    // are gone (declared before them, so destroyed after them)
+    struct petscScope
+    {
+        const bool own;
+        petscScope() : own(petscHold()) {}
+        ~petscScope() { petscRelease(own); }
+    } petscKeep;
+#endif
     conjugateEnergy energy(fluidMeshes, fluidTs, rhoCps, energyDict);
+
+    if (energyDict.lookupOrDefault<Switch>("transient", Switch(false)))
+    {
+        // Transient: every fluid's flow advances one time step, then the
+        // temperature of every region, on the fluxes at the new time
+        const word ddtName(meshes[0].schemes().ddt("ddt(U)"));
+        energy.setTransient(ddtName == "backward");
+        Info<< "Transient with several fluid regions: each time step solves"
+            << " the flow of every fluid, then the temperature of every"
+            << " region as one system" << nl << endl;
+
+        auto timeLoop = [&]()
+        {
+            while (runTime.run())
+            {
+                runTime++;
+                Info<< "Time = " << runTime.userTimeName() << nl << endl;
+                forAll(names, f)
+                {
+                    Info<< "fluid region " << names[f] << ":" << nl << endl;
+                    flows[f].step();
+                }
+                PtrList<volScalarField> aEff(nF);
+                UPtrList<const surfaceScalarField> phis(nF);
+                UPtrList<const volScalarField> alphaEffs(nF);
+                forAll(names, f)
+                {
+                    aEff.set(f, flows[f].alphaEffFn().ptr());
+                    phis.set(f, flows[f].phiPtr);
+                    alphaEffs.set(f, &aEff[f]);
+                }
+                energy.solve(phis, alphaEffs);
+                runTime.write();
+                forAll(names, f)
+                {
+                    flows[f].writeExtra();
+                }
+                runTime.functionObjects().execute();
+                if (!runTime.run())
+                {
+                    energy.reportInterfaceHeat(alphaEffs);
+                }
+                Info<< "ExecutionTime = " << runTime.elapsedCpuTime() << " s"
+                    << "  ClockTime = " << runTime.elapsedClockTime() << " s"
+                    << nl << endl;
+            }
+        };
+
+        // Each fluid is set up inside the previous one's solveRegion, so all
+        // their fields and solvers are alive while the time loop runs
+        std::function<void(label)> setup = [&](const label f)
+        {
+            if (f == nF)
+            {
+                timeLoop();
+                return;
+            }
+            Info<< "======== fluid region " << names[f] << ": set-up" << nl << endl;
+            multiRegion.selectFluid(runTime, names[f]);
+            flows.set(f, new fluidFlowResult(finalTime));
+            flows[f].next = [&setup, f]() { setup(f + 1); };
+            solveRegion(args, runTime, meshes[f], multiRegion, &flows[f]);
+        };
+        setup(0);
+        energy.cyclicCheck();
+        return;
+    }
 
     label maxIter = 0;
     forAll(names, f)

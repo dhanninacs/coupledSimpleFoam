@@ -572,6 +572,38 @@ Foam::petscCoupledSolver::petscCoupledSolver(const dictionary& dict)
 }
 
 
+bool Foam::petscHold()
+{
+    PetscBool inited = PETSC_FALSE;
+    PetscInitialized(&inited);
+    if (inited)
+    {
+        return false;
+    }
+    PetscOptionsSetValue(nullptr, "-use_gpu_aware_mpi", "0");
+    int mpiInited = 0;
+    MPI_Initialized(&mpiInited);
+    if (mpiInited)
+    {
+        PETSC_COMM_WORLD = MPI_COMM_WORLD;
+    }
+    if (PetscInitializeNoArguments())
+    {
+        FatalErrorInFunction << "PetscInitialize failed" << exit(FatalError);
+    }
+    return true;
+}
+
+
+void Foam::petscRelease(const bool own)
+{
+    if (own)
+    {
+        PetscFinalize();
+    }
+}
+
+
 Foam::petscCoupledSolver::~petscCoupledSolver()
 {
     delete static_cast<bamgContext*>(bamgPtr_);
