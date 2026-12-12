@@ -11,8 +11,11 @@ All notable changes to this project are documented here. The format follows
 - Transient mode (`COUPLED { transient yes; }`) now takes the `backward` scheme as well as
   Euler, several outer correctors per step (`nOuterCorrectors`), RAS turbulence and the energy
   equation, and OpenFOAM's transient flux correction (`ddtCorr`, `ddtPhiCoeff`), so the answer
-  no longer depends on the step size. Several fluid regions and solid regions still stop the
-  run at start-up.
+  no longer depends on the step size. Solid regions get `rho*Cv*ddt(T)`: on OpenFOAM's 3-region
+  CHT heatedDuct the temperatures agree with `foamMultiRun` to 0.017 K at Δt 0.05 s. Several
+  fluid regions still stop the run at start-up.
+- `fallbackPreconditioner blockAMG` (PETSc): a failed `fieldsplit` solve hands the rest of the
+  run to the block AMG. It is the default for transient runs.
 - Tutorial `cylinderTurek`: the Schäfer–Turek 2D-2 cylinder at Re = 100. At Δt = 0.005 s it gives
   Cd max 3.211, Cl max 0.978 and St 0.2977, against the benchmark's 3.22–3.24, 0.99–1.01 and
   0.295–0.305.

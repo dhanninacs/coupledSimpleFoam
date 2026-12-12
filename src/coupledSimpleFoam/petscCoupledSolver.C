@@ -456,7 +456,8 @@ Foam::petscCoupledSolver::petscCoupledSolver(const dictionary& dict)
             dict.found("petscOptions") ? "fieldsplit" : "blockAMG"
         )
     ),
-    bamgPtr_(nullptr)
+    bamgPtr_(nullptr),
+    bamgSpare_(nullptr)
 {
     if (preconditioner_ != "fieldsplit" && preconditioner_ != "blockAMG")
     {
@@ -466,7 +467,18 @@ Foam::petscCoupledSolver::petscCoupledSolver(const dictionary& dict)
             << exit(FatalError);
     }
 
-    if (preconditioner_ == "blockAMG")
+    const word fallback(dict.lookupOrDefault<word>("fallbackPreconditioner", "none"));
+    if (fallback != "none" && fallback != "blockAMG")
+    {
+        FatalErrorInFunction
+            << "fallbackPreconditioner " << fallback << " unknown; valid: none, blockAMG"
+            << exit(FatalError);
+    }
+    if
+    (
+        preconditioner_ == "blockAMG"
+     || (preconditioner_ == "fieldsplit" && fallback == "blockAMG")
+    )
     {
         cbamg::Options o;
         o.sweeps = dict.lookupOrDefault<label>("amgSweeps", 1);
@@ -491,7 +503,8 @@ Foam::petscCoupledSolver::petscCoupledSolver(const dictionary& dict)
                 << "amgGlobalCoarse " << gc << " unknown; valid: none, multiplicative, additive"
                 << exit(FatalError);
         }
-        bamgPtr_ = new bamgContext(o, gc == "multiplicative" ? 1 : gc == "additive" ? 2 : 0);
+        void* c = new bamgContext(o, gc == "multiplicative" ? 1 : gc == "additive" ? 2 : 0);
+        if (preconditioner_ == "blockAMG") bamgPtr_ = c; else bamgSpare_ = c;
     }
 
     if (pcReuseInterval_ < 1)
@@ -563,6 +576,8 @@ Foam::petscCoupledSolver::~petscCoupledSolver()
 {
     delete static_cast<bamgContext*>(bamgPtr_);
     bamgPtr_ = nullptr;
+    delete static_cast<bamgContext*>(bamgSpare_);
+    bamgSpare_ = nullptr;
 
     if (built_)
     {
@@ -846,6 +861,14 @@ Foam::label Foam::petscCoupledSolver::solve
         }
     }
 
+    // The initial guess, kept while a fallback preconditioner is ready
+    Vec sInit = nullptr;
+    if (bamgSpare_)
+    {
+        VecDuplicate(s, &sInit);
+        VecCopy(s, sInit);
+    }
+
     KSPSolve(ksp, b, s);
 
     if (bamgPtr_ && std::getenv("CSF_BAMG_TIMING"))
@@ -899,6 +922,64 @@ Foam::label Foam::petscCoupledSolver::solve
     if (s0)
     {
         VecDestroy(&s0);
+    }
+
+    // fallbackPreconditioner blockAMG: a failed fieldsplit solve hands the
+    // run to the block AMG, which solves again from the same initial guess.
+    // (Transient OpenFOAM heatedDuct, a snappyHexMesh mesh: the Schur
+    // field split diverged from the first step at dt 0.01, the block AMG
+    // took 12-19 iterations.)
+    if (reason < 0 && bamgSpare_ && sInit)
+    {
+        Info<< "PETSc: the fieldsplit solve failed (reason " << label(reason)
+            << " after " << label(its) << " iterations); switching to"
+            << " blockAMG for the rest of the run" << endl;
+        KSPDestroy(&ksp);
+        bamgPtr_ = bamgSpare_;
+        bamgSpare_ = nullptr;
+        KSPCreate(PETSC_COMM_WORLD, &ksp);
+        KSPSetOptionsPrefix(ksp, "bamg_");
+        KSPSetType(ksp, KSPFGMRES);
+        KSPGMRESSetRestart(ksp, 30);
+        KSPSetFromOptions(ksp);
+        {
+            PC pc;
+            KSPGetPC(ksp, &pc);
+            PCSetType(pc, PCSHELL);
+            PCShellSetContext(pc, bamgPtr_);
+            PCShellSetSetUp(pc, bamgSetUp);
+            PCShellSetApply(pc, bamgApply);
+            PCShellSetName(pc, "blockAMG");
+        }
+        kspPtr_ = static_cast<void*>(ksp);
+        KSPSetOperators(ksp, A, A);
+        KSPSetTolerances
+        (
+            ksp, relTolerance_, tolerance_, PETSC_DEFAULT,
+            static_cast<PetscInt>(maxIter_)
+        );
+        KSPSetInitialGuessNonzero(ksp, PETSC_TRUE);
+        if (adaptiveRelTol_)
+        {
+            KSPConvergedDefaultSetUIRNorm(ksp);
+        }
+        bamgContext& c = *static_cast<bamgContext*>(bamgPtr_);
+        c.vals = reinterpret_cast<const double*>(sys.valData());
+        c.structure(sys);
+        Info<< "blockAMG: " << c.amg.levels() << " levels, "
+            << c.nCells << " block rows on this rank" << endl;
+        VecCopy(sInit, s);
+        KSPSolve(ksp, b, s);
+        PetscInt its2 = 0;
+        KSPGetIterationNumber(ksp, &its2);
+        KSPGetConvergedReason(ksp, &reason);
+        its += its2;
+        nSolves_ = 1;
+        lastFreshIts_ = its2;
+    }
+    if (sInit)
+    {
+        VecDestroy(&sInit);
     }
 
     if (reason < 0)

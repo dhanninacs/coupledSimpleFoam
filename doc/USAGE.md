@@ -568,6 +568,7 @@ backend**; only the active backend reads them.
 | `nOuterCorrectors` | `label` | `1` | Transient only: coupled solves per time step. |
 | `ddtCorr` | `Switch` | `yes` | Transient only: OpenFOAM's transient flux correction in the Rhie-Chow flux. |
 | `ddtPhiCoeff` | `scalar` | OpenFOAM's formula | Transient only: a constant coefficient for `ddtCorr` (1 makes the steady limit exact). |
+| `fallbackPreconditioner` | `word` | `blockAMG` for transient runs with the default `fieldsplit`, else `none` | PETSc: the preconditioner that takes over, for the rest of the run, when a `fieldsplit` solve fails. |
 | `tolerance` | `scalar` | Eigen `1e-10`, PETSc `1e-30` | Absolute linear-solver tolerance. Eigen: the `BiCGSTAB` iterative tolerance (unused by `SparseLU`, which is direct). PETSc: the `KSPSetTolerances` absolute tolerance, deliberately set unreachably tight so that `relTol` is what stops the inner solve. |
 | `maxLinearIter` | `label` | Eigen `2000`, PETSc `5000` | Inner iteration cap. Unused by `SparseLU`. For large RANS systems, capping this at ~500 and pairing it with a looser `relTol` is the measured recipe (section 4.4). |
 | `dropTolerance` | `scalar` | `1e-4` | Eigen `IncompleteLUT` drop tolerance. `BiCGSTAB` path only. (Was `1e-5`; with `fillFactor 5` the preconditioner builds about 10x faster and the outer loop converges in the same number of iterations.) |
@@ -1640,10 +1641,35 @@ COUPLED
   each corrector solves to `relTol 1e-4` of its own initial residual. PETSc's
   default test, relative to the right-hand side, passed before the first
   iteration in a transient, because the right-hand side holds `V/dt*U_old`. On
-  PETSc the field-split preconditioner is the transient default: the block AMG
-  needed about 30 times its iterations per solve on transient pitzDaily.
-- **Not yet:** solid regions (conjugate) and several fluid regions stop the
-  run at start-up.
+  PETSc the field-split preconditioner is the transient default, with
+  `fallbackPreconditioner blockAMG`: the first field-split solve that fails
+  hands the rest of the run to the block AMG. Neither is best everywhere: on
+  transient pitzDaily the block AMG needed about 30 times the field split's
+  iterations, and on OpenFOAM's 3-D CHT heatedDuct (a snappyHexMesh mesh) the
+  field split diverged at Δt 0.01 s while the block AMG took 12–19 iterations.
+- **Conjugate heat transfer:** solid regions (`solidRegions`, or a
+  `foamMultiRun` case) get `rho*Cv*ddt(T)`, with `rho` and `Cv` (or `Cp`) read
+  from the solid's `physicalProperties`: top-level entries, or OpenFOAM's
+  `mixture/equationOfState/rho` and `mixture/thermodynamics/Cv`. The fluids
+  get `rhoCp*ddt(T)`. All regions use the fluid's `ddt` scheme.
+- **Not yet:** several fluid regions stop the run at start-up.
+
+**Transient conjugate heat transfer, OpenFOAM's `multiRegion/CHT/heatedDuct`**
+(3 regions, 40,560 cells after `splitMeshRegions`, a 525 W heater, from 300 K;
+the case unchanged apart from `COUPLED { transient yes; nOuterCorrectors 2; }`
+in `system/fluid/fvSolution`). Reference: `foamMultiRun` at a fixed Δt of
+1e-3 s on 4 ranks (100 s). Mean temperature at t = 5 s, and the largest
+difference from the reference in any cell over t = 1–5 s:
+
+| Run | Wall time | Fluid | Metal | Heater | max \|dT\| |
+|---|---:|---:|---:|---:|---:|
+| `foamMultiRun`, Δt 1e-3 s | 100 s (4 ranks) | 300.274 K | 302.317 K | 309.220 K | |
+| coupledSimpleFoam, Δt 0.01 s | 154 s (serial) | 300.275 K | 302.322 K | 309.230 K | 0.015 K |
+| coupledSimpleFoam, Δt 0.05 s | 115 s (serial) | 300.277 K | 302.324 K | 309.223 K | 0.017 K |
+
+`foamMultiRun` treats the water as compressible (`rhoThermo`), and
+coupledSimpleFoam as incompressible with constant properties, so a few
+hundredths of a kelvin is the agreement to expect.
 
 **Vortex shedding, Schäfer–Turek 2D-2** (`tutorials/cylinderTurek`, 24,520
 cells, Re 100, serial; window t >= 5 s):

@@ -110,6 +110,12 @@ class conjugateEnergy
     PtrList<fvMesh> solids_;
     PtrList<volScalarField> Ts_;
     scalarList kappa_;
+
+    //- Transient (setTransient): a time term in every region, Euler or
+    //  backward; the solids' volumetric heat capacity rho*Cv, J/(m^3 K)
+    bool transient_ = false;
+    bool backward_ = false;
+    scalarList rhoCvS_;
     //- Each solid's heat sources from its fvModels, in W per cell (empty
     //  when it has none)
     List<scalarField> heatSource_;
@@ -268,6 +274,11 @@ public:
         const UPtrList<const surfaceScalarField>& phis,
         const UPtrList<const volScalarField>& alphaEffs
     );
+    //- Add the time term rhoCp*ddt(T) to every region from now on (the
+    //  fluids' rhoCp, the solids' rho*Cv from physicalProperties): Euler, or
+    //  backward (Euler on a step whose two old levels coincide)
+    void setTransient(const bool backward);
+
     //- Print the heat crossing each interface, in W, from region A to B
     void reportInterfaceHeat(const UPtrList<const volScalarField>& alphaEffs) const;
 

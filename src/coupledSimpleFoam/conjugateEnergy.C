@@ -106,6 +106,35 @@ namespace
         }
         return props.subDict("mixture").subDict("transport").lookup<Foam::scalar>("kappa");
     }
+
+    // rho*Cv of a solid: top-level rho and Cv (or Cp), or OpenFOAM's
+    // heSolidThermo mixture (equationOfState/rho, thermodynamics/Cv or Cp)
+    Foam::scalar readRhoCv(const Foam::fvMesh& solid)
+    {
+        Foam::IOdictionary props
+        (
+            Foam::IOobject
+            (
+                "physicalProperties",
+                solid.time().constant(),
+                solid,
+                Foam::IOobject::MUST_READ,
+                Foam::IOobject::NO_WRITE,
+                false
+            )
+        );
+        const Foam::dictionary* rhoD = &props;
+        const Foam::dictionary* cD = &props;
+        if (!props.found("rho"))
+        {
+            rhoD = &props.subDict("mixture").subDict("equationOfState");
+            cD = &props.subDict("mixture").subDict("thermodynamics");
+        }
+        const Foam::scalar rho = rhoD->lookup<Foam::scalar>("rho");
+        const Foam::scalar c =
+            cD->found("Cv") ? cD->lookup<Foam::scalar>("Cv") : cD->lookup<Foam::scalar>("Cp");
+        return rho*c;
+    }
 }
 
 
@@ -951,11 +980,37 @@ void Foam::conjugateEnergy::assemble
         const FieldField<Field, scalar>& boundaryCoeffs,
         const fvMesh& mesh,
         label off,
-        const labelHashSet& skip
+        const labelHashSet& skip,
+        const volScalarField& T,
+        const scalar rhoC
     )
     {
         scalarField diag(diag0);
         scalarField source(source0);
+        if (transient_)
+        {
+            // rhoC*ddt(T)*V: Euler, or backward with OpenFOAM's coefficients
+            // (backwardDdtScheme), from this region's own old levels
+            const scalar dt = mesh.time().deltaTValue();
+            const volScalarField& T0 = T.oldTime();
+            const volScalarField& T00 = T0.oldTime();
+            scalar cN = 1, cO = 1, cOO = 0;
+            if (backward_ && T00.timeIndex() != T0.timeIndex())
+            {
+                const scalar dt0 = mesh.time().deltaT0Value();
+                cOO = dt*dt/(dt0*(dt + dt0));
+                cN = 1 + dt/(dt + dt0);
+                cO = cN + cOO;
+            }
+            const scalarField& V = mesh.V();
+            forAll(diag, i)
+            {
+                const scalar c = rhoC*V[i]/dt;
+                diag[i] += cN*c;
+                source[i] +=
+                    c*(cO*T0.primitiveField()[i] - cOO*T00.primitiveField()[i]);
+            }
+        }
         forAll(mesh.boundary(), pi)
         {
             if (skip.found(pi))
@@ -1015,7 +1070,7 @@ void Foam::conjugateEnergy::assemble
             TEqn.diag(), TEqn.upper(),
             TEqn.hasLower() ? TEqn.lower() : TEqn.upper(),
             TEqn.source(), TEqn.internalCoeffs(), TEqn.boundaryCoeffs(),
-            fluids_[f], offset_[f], skip
+            fluids_[f], offset_[f], skip, Tfs_[f], rhoCps_[f]
         );
     }
     forAll(solids_, s)
@@ -1084,7 +1139,8 @@ void Foam::conjugateEnergy::assemble
                 TEqn.diag(), TEqn.upper(), TEqn.upper(),
                 withSources(TEqn.source())(),
                 TEqn.internalCoeffs(), TEqn.boundaryCoeffs(),
-                solids_[s], offset_[nFluid_ + s], skip
+                solids_[s], offset_[nFluid_ + s], skip, Ts_[s],
+                transient_ ? rhoCvS_[s] : 0
             );
         }
         else
@@ -1139,7 +1195,8 @@ void Foam::conjugateEnergy::assemble
             region
             (
                 diag, solidUpper_[s], solidUpper_[s], withSources(source)(),
-                ic, bc, mesh, offset_[nFluid_ + s], skip
+                ic, bc, mesh, offset_[nFluid_ + s], skip, Ts_[s],
+                transient_ ? rhoCvS_[s] : 0
             );
         }
     }
@@ -1172,6 +1229,25 @@ void Foam::conjugateEnergy::assemble
             << "conjugate assembly produced " << k
             << " contributions against a pattern of " << slot_.size()
             << exit(FatalError);
+    }
+}
+
+
+void Foam::conjugateEnergy::setTransient(const bool backward)
+{
+    transient_ = true;
+    backward_ = backward;
+    rhoCvS_.setSize(solids_.size());
+    forAll(solids_, s)
+    {
+        rhoCvS_[s] = readRhoCv(solids_[s]);
+        Info<< "Conjugate region " << solids_[s].name() << ": rho*Cv = "
+            << rhoCvS_[s] << " J/(m^3 K)" << endl;
+    }
+    // Keep two old time levels of every temperature
+    for (label r = 0; r < nFluid_ + solids_.size(); r++)
+    {
+        regionT(r).oldTime().oldTime();
     }
 }
 

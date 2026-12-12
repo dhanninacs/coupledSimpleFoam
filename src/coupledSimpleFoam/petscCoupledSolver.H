@@ -140,6 +140,11 @@ class petscCoupledSolver
         //- blockAMG state (a bamgContext), nullptr otherwise
         void* bamgPtr_;
 
+        //- fallbackPreconditioner blockAMG: a blockAMG context kept ready,
+        //  taken over (for the rest of the run) when a fieldsplit solve
+        //  fails; nullptr otherwise
+        void* bamgSpare_;
+
 
 public:
 

@@ -376,6 +376,11 @@ void solveRegion
         {
             coupledDict.add("preconditioner", word("fieldsplit"));
             chosen.append("preconditioner fieldsplit");
+            if (!coupledDict.found("fallbackPreconditioner"))
+            {
+                coupledDict.add("fallbackPreconditioner", word("blockAMG"));
+                chosen.append("fallbackPreconditioner blockAMG");
+            }
         }
 
         // Rebuilding the PETSc preconditioner every outer iteration costs
@@ -435,12 +440,11 @@ void solveRegion
     scalar ddtPhiCoeff = -1;    // < 0: OpenFOAM's 1 - min(|phiCorr|/|phi|, 1)
     if (transient)
     {
-        if (flowOnly || conjugate.valid())
+        if (flowOnly)
         {
             FatalErrorInFunction
                 << "transient p-U is not implemented yet for several fluid"
-                << " regions or with solid regions (COUPLED/solidRegions)"
-                << exit(FatalError);
+                << " regions" << exit(FatalError);
         }
         {
             ITstream& is = mesh.schemes().ddt("ddt(U)");
@@ -452,6 +456,10 @@ void solveRegion
                 << "transient p-U implements the Euler and backward ddt"
                 << " schemes, not " << ddtSchemeName
                 << exit(FatalError);
+        }
+        if (conjugate.valid())
+        {
+            conjugate->setTransient(ddtSchemeName == "backward");
         }
         nOuterCorrectors =
             coupledDict.lookupOrDefault<label>("nOuterCorrectors", 1);
