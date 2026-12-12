@@ -2380,6 +2380,7 @@ void solveMultiFluid
         petscScope() : own(petscHold()) {}
         ~petscScope() { petscRelease(own); }
     } petscKeep;
+    Info<< "PETSc held for every fluid region" << nl << endl;
 #endif
 
     const wordList names(multiRegion.fluids);
