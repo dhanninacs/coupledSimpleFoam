@@ -135,6 +135,8 @@ Description
 #include "fvCellZone.H"
 #include "coupledLinearSystem.H"
 #include "conjugateEnergy.H"
+#include "multiRegionCase.H"
+#include "uniformDimensionedFields.H"
 #include "amgxCommon.H"
 #include <cstdlib>
 
@@ -162,9 +164,26 @@ int main(int argc, char *argv[])
     #include "addRegionOption.H"
     #include "setRootCase.H"
     #include "createTime.H"
-    // The mesh of -region <name> (the fluid region of a conjugate case), else
-    // the default region: createMesh.H with the region name of setRegionName.H.
-    #include "setRegionName.H"
+    // The mesh of -region <name> (the fluid region of a conjugate case); else,
+    // for a case laid out for foamMultiRun (regionSolvers in controlDict), its
+    // fluid region with its solids (multiRegionCase.H); else the default region.
+    Foam::multiRegionCase multiRegion;
+    Foam::word regionName(Foam::polyMesh::defaultRegion);
+    if (args.optionReadIfPresent("region", regionName))
+    {
+        Info<< "Create mesh " << regionName << " for time = "
+            << runTime.name() << nl << endl;
+    }
+    else if (multiRegion.read(runTime))
+    {
+        regionName = multiRegion.fluid;
+        Info<< "Create mesh " << regionName << " for time = "
+            << runTime.name() << nl << endl;
+    }
+    else
+    {
+        Info<< "Create mesh for time = " << runTime.name() << nl << endl;
+    }
     Foam::fvMesh mesh
     (
         Foam::IOobject(regionName, runTime.name(), runTime, Foam::IOobject::MUST_READ)
@@ -179,6 +198,10 @@ int main(int argc, char *argv[])
       ? mesh.solution().subDict("COUPLED")
       : dictionary::null
     );
+
+    // A foamMultiRun case: energy on, its solids, and rhoCp and Pr from the
+    // fluid's physical properties, unless COUPLED sets them
+    multiRegion.setDefaults(coupledDict);
 
     // ---------------------------------------------- case-aware defaults
     // Entries the case leaves out are chosen from the case, so a COUPLED
@@ -1385,6 +1408,7 @@ int main(int argc, char *argv[])
                 << " iterations" << nl << endl;
 
             runTime.writeNow();
+            writeMultiRegionPressure();
             runTime.functionObjects().execute();
 
             Info<< "ExecutionTime = " << runTime.elapsedCpuTime() << " s"
@@ -1713,7 +1737,10 @@ int main(int argc, char *argv[])
         // "Solving for k, Initial residual = ..." lines, so the log stays
         // foamLog/PyFoam parseable.  For a laminar (Stokes) model both calls
         // are no-ops, which is why the laminar path is bit-for-bit unchanged.
-        viscosity->correct();
+        if (viscosity.valid())
+        {
+            viscosity->correct();
+        }
         momentumTransport->correct();
 
         sectionTimer("turbulence");
@@ -1762,7 +1789,7 @@ int main(int argc, char *argv[])
             {
                 fvScalarMatrix TEqn
                 (
-                    fvm::div(phi, T)
+                    fvm::div(phi, T, multiRegionCase::TdivScheme(mesh))
                   - fvm::laplacian(alphaEff, T)
                 );
 
@@ -1888,6 +1915,7 @@ int main(int argc, char *argv[])
         {
             runTime.write();
         }
+        writeMultiRegionPressure();
 
         runTime.functionObjects().execute();
 
@@ -1903,6 +1931,7 @@ int main(int argc, char *argv[])
         if (iter == 0)
         {
             runTime.writeNow();
+            writeMultiRegionPressure();
         }
     }
 

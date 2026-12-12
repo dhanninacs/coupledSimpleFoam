@@ -1,6 +1,6 @@
 # coupledSimpleFoam tutorials
 
-Eight self-contained cases for `coupledSimpleFoam`, the steady-state
+Nine self-contained cases for `coupledSimpleFoam`, the steady-state
 incompressible solver that assembles momentum and continuity into a single
 implicitly coupled linear system (block size 4, unknowns interleaved
 `[u, v, w, p]` per cell).
@@ -19,6 +19,7 @@ installed, and nothing else. Each carries its own `Allrun`, `Allclean` and
 | [`heatedDuct`](heatedDuct/) | 8 000 | plane channel with isothermal walls, Re = 20, Pr = 7, laminar | `solveEnergy`, thermal boundary conditions, the energy-balance log line, and the Nu = 7.54 physics gate | a few seconds |
 | [`functionObjects`](functionObjects/) | 480 | 2-D RANS channel | runtime `controlDict` function objects, the coupled `U`/`p` residual store, `writeControl writeTime` on the final step | a few seconds |
 | [`cyclicConjugate`](cyclicConjugate/) | 1 600 | periodic conjugate channel with a hot solid block | cyclic patches in the p-U system and in the combined fluid/solid temperature system; the `conjugate cyclic check` line | a few seconds |
+| [`foamMultiRunHeatedDuct`](foamMultiRunHeatedDuct/) | 124 800 | OpenFOAM's own 3-region `multiRegion/CHT/heatedDuct`: water, an aluminium wall, a 525 W heater | a `foamMultiRun` case run unchanged: `regionSolvers`, `p_rgh`, `coupledTemperature`, a solid-solid interface, a solid `heatSource`; the heat-balance gate | about 7 s |
 
 ## Running them
 

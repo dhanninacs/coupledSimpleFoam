@@ -1,0 +1,71 @@
+#!/bin/sh
+# foamMultiRunHeatedDuct - coupledSimpleFoam on a foamMultiRun case, unchanged.
+#
+# Copies OpenFOAM's own three-region tutorial multiRegion/CHT/heatedDuct (a
+# water channel, an aluminium wall and a 525 W heater inside it), meshes it as
+# that tutorial's Allrun does, and runs coupledSimpleFoam on the same files in
+# place of foamMultiRun: the fluid is read from its thermoType (rho, Cp, mu,
+# Pr), p_rgh carries the pressure, the coupledTemperature patches are the
+# interfaces (fluid-metal and metal-heater), and the heater's heatSource is
+# taken from constant/heater/fvModels.
+#
+#   ./Allrun              serial
+#   ./Allrun -parallel    4 ranks (decomposePar -allRegions, as the tutorial)
+#
+# Steady state: coupledSimpleFoam is a steady solver, so it gives the state
+# the tutorial's transient run tends to. The check is the heat balance: the
+# heat crossing the fluid-metal interface must equal the heater's 525 W.
+cd "${0%/*}" || exit 1
+
+if [ -z "$WM_PROJECT_DIR" ]; then
+    echo "$0: source the OpenFOAM etc/bashrc first." 1>&2
+    exit 1
+fi
+if ! command -v coupledSimpleFoam > /dev/null 2>&1; then
+    echo "$0: coupledSimpleFoam is not on PATH; run ./Allwmake first." 1>&2
+    exit 1
+fi
+src="$FOAM_TUTORIALS/multiRegion/CHT/heatedDuct"
+if [ ! -d "$src" ]; then
+    echo "$0: $src not found (OpenFOAM's tutorials are needed)." 1>&2
+    exit 1
+fi
+
+./Allclean
+cp -r "$src/0" "$src/constant" "$src/system" . || exit 1
+
+blockMesh > log.blockMesh 2>&1 || { echo "blockMesh failed"; tail -20 log.blockMesh; exit 1; }
+snappyHexMesh > log.snappyHexMesh 2>&1 || { echo "snappyHexMesh failed"; tail -20 log.snappyHexMesh; exit 1; }
+splitMeshRegions -cellZones all -defaultRegion fluid > log.splitMeshRegions 2>&1 \
+    || { echo "splitMeshRegions failed"; tail -20 log.splitMeshRegions; exit 1; }
+
+if [ "$1" = "-parallel" ]; then
+    decomposePar -allRegions > log.decomposePar 2>&1 || { echo "decomposePar failed"; exit 1; }
+    np=$(sed -n 's/^numberOfSubdomains *\([0-9]*\);.*/\1/p' system/decomposeParDict)
+    mpirun -np "$np" coupledSimpleFoam -parallel > log.coupledSimpleFoam 2>&1 \
+        || { echo "solver failed"; tail -30 log.coupledSimpleFoam; exit 1; }
+    reconstructPar -allRegions -latestTime > log.reconstructPar 2>&1
+else
+    coupledSimpleFoam > log.coupledSimpleFoam 2>&1 \
+        || { echo "solver failed"; tail -30 log.coupledSimpleFoam; exit 1; }
+fi
+
+log=log.coupledSimpleFoam
+grep -q "COUPLED solution converged" $log \
+    || { echo "FAIL foamMultiRunHeatedDuct: did not converge"; exit 1; }
+
+iters=$(sed -n 's/.*COUPLED solution converged in \([0-9]*\) iterations.*/\1/p' $log)
+# The last energy check: the interface flux in kinematic units (W/(rho*Cp))
+q=$(grep "coupled energy check" $log | tail -1 | sed 's/.*wall heat flux = \([^,]*\),.*/\1/')
+rhoCp=$(grep "COUPLED entries from the foamMultiRun case" $log | sed 's/.*rhoCp \([^;]*\);.*/\1/')
+src=$(grep "heatSource energySource" $log | head -1 | sed 's/.*(\([0-9.e+-]*\) W).*/\1/')
+watts=$(awk -v q="$q" -v r="$rhoCp" 'BEGIN { printf "%.6f", q*r }')
+
+echo "  Outer iterations to convergence : $iters   (expected 15)"
+echo "  Heat into the fluid             : $watts W   (heater: $src W)"
+
+if ! awk -v w="$watts" -v s="$src" 'BEGIN { d = w - s; if (d < 0) d = -d; exit !(d < 1e-4*s) }'; then
+    echo "FAIL foamMultiRunHeatedDuct: heat into the fluid $watts W against the heater's $src W"
+    exit 1
+fi
+echo "PASS  foamMultiRunHeatedDuct"

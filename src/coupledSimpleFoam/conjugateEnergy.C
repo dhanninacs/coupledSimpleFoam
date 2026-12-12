@@ -3,6 +3,8 @@
 \*---------------------------------------------------------------------------*/
 
 #include "conjugateEnergy.H"
+#include "multiRegionCase.H"
+#include "fvCellZone.H"
 #include "cyclicFvPatch.H"
 
 #include <algorithm>
@@ -140,6 +142,7 @@ Foam::conjugateEnergy::conjugateEnergy
             coupledDict.lookupOrDefault<word>("amgxSmoother", "GS")
         )
     ),
+    TdivScheme_(multiRegionCase::TdivScheme(fluid)),
     n_(0),
     patternBuilt_(false),
     seg_(0),
@@ -234,6 +237,7 @@ Foam::conjugateEnergy::conjugateEnergy
     }
 
     matchInterfaces();
+    readHeatSources();
 
     Info<< "Conjugate energy: " << nGlobal_ << " cells in one system, "
         << ifaces_.size() << " interface(s), rhoCp " << rhoCp_
@@ -355,118 +359,203 @@ namespace
 
 void Foam::conjugateEnergy::matchInterfaces()
 {
-    const word fluidName = fluid_.name();
-    forAll(solids_, s)
+    auto patchIndex = [](const fvMesh& mesh, const word& name)
     {
-        const word solidName = solids_[s].name();
-        auto patchIndex = [](const fvMesh& mesh, const word& name)
+        forAll(mesh.boundary(), pi)
         {
-            forAll(mesh.boundary(), pi)
+            if (mesh.boundary()[pi].name() == name) return pi;
+        }
+        return label(-1);
+    };
+
+    const label nRegions = solids_.size() + 1;
+    for (label ra = 0; ra < nRegions; ra++)
+    {
+        for (label rb = ra + 1; rb < nRegions; rb++)
+        {
+            const fvMesh& mA = regionMesh(ra);
+            const fvMesh& mB = regionMesh(rb);
+            const word nameA = mA.name() + "_to_" + mB.name();
+            const word nameB = mB.name() + "_to_" + mA.name();
+            const label pa = patchIndex(mA, nameA);
+            const label pb = patchIndex(mB, nameB);
+            if (pa < 0 && pb < 0)
             {
-                if (mesh.boundary()[pi].name() == name) return pi;
+                continue;  // these two regions do not touch
             }
-            return label(-1);
-        };
-        const label fp = patchIndex(fluid_, fluidName + "_to_" + solidName);
-        const label sp = patchIndex(solids_[s], solidName + "_to_" + fluidName);
-        if (fp < 0 || sp < 0)
-        {
-            continue;  // this solid does not touch the fluid
-        }
-        const fvPatch& pF = fluid_.boundary()[fp];
-        const fvPatch& pS = solids_[s].boundary()[sp];
-
-        // Both sides over all ranks, in rank order
-        const vectorField cf(allFaces(vectorField(pF.Cf())));
-        const vectorField cs(allFaces(vectorField(pS.Cf())));
-        if (cf.size() != cs.size())
-        {
-            FatalErrorInFunction
-                << "interface " << fluidName << "_to_" << solidName << " has "
-                << cf.size() << " faces but its other side has " << cs.size()
-                << "; the conjugate solve needs a conformal interface"
-                << exit(FatalError);
-        }
-        scalarField rowF(pF.size());
-        forAll(rowF, i) rowF[i] = scalar(rowStart_ + pF.faceCells()[i]);
-        scalarField rowS(pS.size());
-        forAll(rowS, i) rowS[i] = scalar(rowStart_ + offset_[s + 1] + pS.faceCells()[i]);
-        const scalarField gRowF(allFaces(rowF));
-        const scalarField gRowS(allFaces(rowS));
-        const scalarField gdS(allFaces(scalarField(pS.deltaCoeffs())));
-        const scalarField gMagSf(allFaces(scalarField(pF.magSf())));
-        const label startF = globalIndex(pF.size()).offset(Pstream::myProcNo());
-        const label startS = globalIndex(pS.size()).offset(Pstream::myProcNo());
-
-        // Match by face centre: sort both sides lexicographically, pair in
-        // order, and check every pair.
-        auto order = [](const vectorField& c)
-        {
-            std::vector<label> idx(c.size());
-            for (label i = 0; i < c.size(); i++) idx[i] = i;
-            std::sort
-            (
-                idx.begin(), idx.end(),
-                [&](label a, label b)
-                {
-                    const scalar tol = 1e-9;
-                    if (std::abs(c[a].x() - c[b].x()) > tol) return c[a].x() < c[b].x();
-                    if (std::abs(c[a].y() - c[b].y()) > tol) return c[a].y() < c[b].y();
-                    return c[a].z() < c[b].z();
-                }
-            );
-            return idx;
-        };
-        const std::vector<label> of = order(cf);
-        const std::vector<label> os = order(cs);
-
-        const scalar span = cf.size() ? mag(max(cf) - min(cf)) : 0;
-        const label np = cf.size();
-        interface ifc;
-        ifc.solid = s;
-        ifc.fluidPatch = fp;
-        ifc.solidPatch = sp;
-        ifc.pairF.setSize(np);
-        ifc.pairS.setSize(np);
-        ifc.gidF.resize(np);
-        ifc.gidS.resize(np);
-        ifc.hS.setSize(np);
-        ifc.magSf.setSize(np);
-        DynamicList<label> fFace, fPair, sFace, sPair;
-        for (label k = 0; k < np; k++)
-        {
-            ifc.pairF[k] = of[k];
-            ifc.pairS[k] = os[k];
-            if (mag(cf[of[k]] - cs[os[k]]) > 1e-6*max(span, small))
+            if (pa < 0 || pb < 0)
             {
                 FatalErrorInFunction
-                    << "interface " << fluidName << "_to_" << solidName
-                    << ": face centres " << cf[of[k]] << " and " << cs[os[k]]
-                    << " do not match; the conjugate solve needs a conformal"
-                    << " interface" << exit(FatalError);
+                    << "region " << (pa < 0 ? mB.name() : mA.name())
+                    << " has the interface patch " << (pa < 0 ? nameB : nameA)
+                    << " but region " << (pa < 0 ? mA.name() : mB.name())
+                    << " has no " << (pa < 0 ? nameA : nameB)
+                    << exit(FatalError);
             }
-            ifc.gidF[k] = int(std::llround(gRowF[of[k]]));
-            ifc.gidS[k] = int(std::llround(gRowS[os[k]]));
-            ifc.hS[k] = kappa_[s]*gdS[os[k]];
-            ifc.magSf[k] = gMagSf[of[k]];
-            if (of[k] >= startF && of[k] < startF + pF.size())
+            const fvPatch& pA = mA.boundary()[pa];
+            const fvPatch& pB = mB.boundary()[pb];
+
+            // Both sides over all ranks, in rank order
+            const vectorField ca(allFaces(vectorField(pA.Cf())));
+            const vectorField cb(allFaces(vectorField(pB.Cf())));
+            if (ca.size() != cb.size())
             {
-                fFace.append(of[k] - startF);
-                fPair.append(k);
+                FatalErrorInFunction
+                    << "interface " << nameA << " has " << ca.size()
+                    << " faces but its other side has " << cb.size()
+                    << "; the conjugate solve needs a conformal interface"
+                    << exit(FatalError);
             }
-            if (os[k] >= startS && os[k] < startS + pS.size())
+            scalarField rowA(pA.size());
+            forAll(rowA, i) rowA[i] = scalar(rowStart_ + offset_[ra] + pA.faceCells()[i]);
+            scalarField rowB(pB.size());
+            forAll(rowB, i) rowB[i] = scalar(rowStart_ + offset_[rb] + pB.faceCells()[i]);
+            const scalarField gRowA(allFaces(rowA));
+            const scalarField gRowB(allFaces(rowB));
+            const scalarField gdA(allFaces(scalarField(pA.deltaCoeffs())));
+            const scalarField gdB(allFaces(scalarField(pB.deltaCoeffs())));
+            const scalarField gMagSf(allFaces(scalarField(pA.magSf())));
+            const label startA = globalIndex(pA.size()).offset(Pstream::myProcNo());
+            const label startB = globalIndex(pB.size()).offset(Pstream::myProcNo());
+
+            // Match by face centre: sort both sides lexicographically, pair
+            // in order, and check every pair.
+            auto order = [](const vectorField& c)
             {
-                sFace.append(os[k] - startS);
-                sPair.append(k);
+                std::vector<label> idx(c.size());
+                for (label i = 0; i < c.size(); i++) idx[i] = i;
+                std::sort
+                (
+                    idx.begin(), idx.end(),
+                    [&](label a, label b)
+                    {
+                        const scalar tol = 1e-9;
+                        if (std::abs(c[a].x() - c[b].x()) > tol) return c[a].x() < c[b].x();
+                        if (std::abs(c[a].y() - c[b].y()) > tol) return c[a].y() < c[b].y();
+                        return c[a].z() < c[b].z();
+                    }
+                );
+                return idx;
+            };
+            const std::vector<label> oa = order(ca);
+            const std::vector<label> ob = order(cb);
+
+            const scalar span = ca.size() ? mag(max(ca) - min(ca)) : 0;
+            const label np = ca.size();
+            interface ifc;
+            ifc.rA = ra;
+            ifc.rB = rb;
+            ifc.pA = pa;
+            ifc.pB = pb;
+            ifc.pairA.setSize(np);
+            ifc.pairB.setSize(np);
+            ifc.gidA.resize(np);
+            ifc.gidB.resize(np);
+            ifc.hA.setSize(ra == 0 ? 0 : np);
+            ifc.hB.setSize(np);
+            ifc.magSf.setSize(np);
+            DynamicList<label> aFace, aPair, bFace, bPair;
+            for (label k = 0; k < np; k++)
+            {
+                ifc.pairA[k] = oa[k];
+                ifc.pairB[k] = ob[k];
+                if (mag(ca[oa[k]] - cb[ob[k]]) > 1e-6*max(span, small))
+                {
+                    FatalErrorInFunction
+                        << "interface " << nameA << ": face centres "
+                        << ca[oa[k]] << " and " << cb[ob[k]]
+                        << " do not match; the conjugate solve needs a"
+                        << " conformal interface" << exit(FatalError);
+                }
+                ifc.gidA[k] = int(std::llround(gRowA[oa[k]]));
+                ifc.gidB[k] = int(std::llround(gRowB[ob[k]]));
+                if (ra > 0) ifc.hA[k] = kappa_[ra - 1]*gdA[oa[k]];
+                ifc.hB[k] = kappa_[rb - 1]*gdB[ob[k]];
+                ifc.magSf[k] = gMagSf[oa[k]];
+                if (oa[k] >= startA && oa[k] < startA + pA.size())
+                {
+                    aFace.append(oa[k] - startA);
+                    aPair.append(k);
+                }
+                if (ob[k] >= startB && ob[k] < startB + pB.size())
+                {
+                    bFace.append(ob[k] - startB);
+                    bPair.append(k);
+                }
             }
+            ifc.faceA.transfer(aFace);
+            ifc.pairOfA.transfer(aPair);
+            ifc.faceB.transfer(bFace);
+            ifc.pairOfB.transfer(bPair);
+            Info<< "Conjugate interface " << nameA << ": " << np
+                << " face pairs" << endl;
+            ifaces_.append(ifc);
         }
-        ifc.fluidFace.transfer(fFace);
-        ifc.fluidPair.transfer(fPair);
-        ifc.solidFace.transfer(sFace);
-        ifc.solidPair.transfer(sPair);
-        Info<< "Conjugate interface " << fluidName << "_to_" << solidName
-            << ": " << np << " face pairs" << endl;
-        ifaces_.append(ifc);
+    }
+}
+
+
+void Foam::conjugateEnergy::readHeatSources()
+{
+    heatSource_.setSize(solids_.size());
+    forAll(solids_, s)
+    {
+        const fvMesh& mesh = solids_[s];
+        // READ_IF_PRESENT through IOdictionary, which reads the case's
+        // constant/<solid>/fvModels in a decomposed run too (a global file;
+        // decomposePar copies only the mesh into processor*/constant)
+        const IOdictionary models
+        (
+            IOobject
+            (
+                "fvModels",
+                mesh.time().constant(),
+                mesh,
+                IOobject::READ_IF_PRESENT,
+                IOobject::NO_WRITE,
+                false
+            )
+        );
+        forAllConstIter(dictionary, models, iter)
+        {
+            if (!iter().isDict())
+            {
+                continue;
+            }
+            const dictionary& d = iter().dict();
+            const word type(d.lookup("type"));
+            if (type != "heatSource")
+            {
+                FatalIOErrorInFunction(d)
+                    << "fvModel " << iter().keyword() << " (" << type
+                    << ") in solid region " << mesh.name() << ": the conjugate"
+                    << " solve takes heatSource only" << exit(FatalIOError);
+            }
+            const fvCellZone zone(mesh, d);
+            const scalar V = zone.V();
+            const scalar q =
+                d.found("q")
+              ? d.lookup<scalar>("q")
+              : d.lookup<scalar>("Q")/max(V, vSmall);
+            scalarField& Q = heatSource_[s];
+            if (Q.empty())
+            {
+                Q.setSize(mesh.nCells(), 0.0);
+            }
+            const scalarField& Vc = mesh.V();
+            if (zone.all())
+            {
+                forAll(Q, c) Q[c] += q*Vc[c];
+            }
+            else
+            {
+                const labelUList& cells = zone.zone();
+                forAll(cells, i) Q[cells[i]] += q*Vc[cells[i]];
+            }
+            Info<< "Conjugate region " << mesh.name() << ": heatSource "
+                << iter().keyword() << ", " << q << " W/m^3 over "
+                << V << " m^3 (" << q*V << " W)" << endl;
+        }
     }
 }
 
@@ -524,25 +613,26 @@ void Foam::conjugateEnergy::buildPattern()
     {
         region(solids_[s], offset_[s + 1]);
     }
-    // Interfaces: the fluid rows of the pairs whose fluid face is here, then
-    // the solid rows of those whose solid face is here
+    // Interfaces: the A rows of the pairs whose A face is here, then the B
+    // rows of those whose B face is here
     for (const interface& ifc : ifaces_)
     {
-        const labelUList& fcF = fluid_.boundary()[ifc.fluidPatch].faceCells();
-        const labelUList& fcS = solids_[ifc.solid].boundary()[ifc.solidPatch].faceCells();
-        const label so = offset_[ifc.solid + 1];
-        forAll(ifc.fluidFace, i)
+        const labelUList& fcA = regionMesh(ifc.rA).boundary()[ifc.pA].faceCells();
+        const labelUList& fcB = regionMesh(ifc.rB).boundary()[ifc.pB].faceCells();
+        const label oA = offset_[ifc.rA];
+        const label oB = offset_[ifc.rB];
+        forAll(ifc.faceA, i)
         {
-            const int a = fcF[ifc.fluidFace[i]];
+            const int a = oA + fcA[ifc.faceA[i]];
             rows.push_back(a); cols.push_back(g0 + a);
-            rows.push_back(a); cols.push_back(ifc.gidS[ifc.fluidPair[i]]);
+            rows.push_back(a); cols.push_back(ifc.gidB[ifc.pairOfA[i]]);
         }
         endSegment(rows.size());
-        forAll(ifc.solidFace, i)
+        forAll(ifc.faceB, i)
         {
-            const int b = so + fcS[ifc.solidFace[i]];
+            const int b = oB + fcB[ifc.faceB[i]];
             rows.push_back(b); cols.push_back(g0 + b);
-            rows.push_back(b); cols.push_back(ifc.gidF[ifc.solidPair[i]]);
+            rows.push_back(b); cols.push_back(ifc.gidA[ifc.pairOfB[i]]);
         }
         endSegment(rows.size());
     }
@@ -710,19 +800,28 @@ void Foam::conjugateEnergy::solidMatrix
 }
 
 
-Foam::tmp<Foam::scalarField> Foam::conjugateEnergy::interfaceHF
+Foam::tmp<Foam::scalarField> Foam::conjugateEnergy::hAPairs
 (
     const interface& ifc,
     const volScalarField& alphaEff
 ) const
 {
-    // rhoCp*alphaEff*deltaCoeff of every fluid interface face, all ranks
-    const fvPatch& pF = fluid_.boundary()[ifc.fluidPatch];
+    if (ifc.rA > 0)
+    {
+        return tmp<scalarField>(new scalarField(ifc.hA));
+    }
+    // The fluid side: rhoCp*alphaEff*deltaCoeff of every interface face,
+    // all ranks, then by pair
+    const fvPatch& pF = fluid_.boundary()[ifc.pA];
     const scalarField& dF = pF.deltaCoeffs();
-    const scalarField& aF = alphaEff.boundaryField()[ifc.fluidPatch];
+    const scalarField& aF = alphaEff.boundaryField()[ifc.pA];
     scalarField h(pF.size());
     forAll(h, f) h[f] = rhoCp_*aF[f]*dF[f];
-    return tmp<scalarField>(new scalarField(allFaces(h)));
+    const scalarField hAll(allFaces(h));
+    tmp<scalarField> th(new scalarField(ifc.pairA.size()));
+    scalarField& hp = th.ref();
+    forAll(hp, k) hp[k] = hAll[ifc.pairA[k]];
+    return th;
 }
 
 
@@ -804,10 +903,16 @@ void Foam::conjugateEnergy::assemble
 
     // Fluid: the same equation as the segregated path, in W/K.
     {
-        fvScalarMatrix TEqn(fvm::div(phi, Tf_) - fvm::laplacian(alphaEff, Tf_));
+        fvScalarMatrix TEqn
+        (
+            fvm::div(phi, Tf_, TdivScheme_) - fvm::laplacian(alphaEff, Tf_)
+        );
         TEqn *= dimensionedScalar("rhoCp", dimless, rhoCp_);
         labelHashSet skip;
-        for (const interface& ifc : ifaces_) skip.insert(ifc.fluidPatch);
+        for (const interface& ifc : ifaces_)
+        {
+            if (ifc.rA == 0) skip.insert(ifc.pA);
+        }
         region
         (
             TEqn.diag(), TEqn.upper(),
@@ -821,8 +926,16 @@ void Foam::conjugateEnergy::assemble
         labelHashSet skip;
         for (const interface& ifc : ifaces_)
         {
-            if (ifc.solid == s) skip.insert(ifc.solidPatch);
+            if (ifc.rA == s + 1) skip.insert(ifc.pA);
+            if (ifc.rB == s + 1) skip.insert(ifc.pB);
         }
+        // The solid's heat sources, in W per cell, on the right-hand side
+        auto withSources = [&](const scalarField& source)
+        {
+            tmp<scalarField> t(new scalarField(source));
+            if (heatSource_[s].size()) t.ref() += heatSource_[s];
+            return t;
+        };
 
         if (!solidCached_)
         {
@@ -871,7 +984,8 @@ void Foam::conjugateEnergy::assemble
 
             region
             (
-                TEqn.diag(), TEqn.upper(), TEqn.upper(), TEqn.source(),
+                TEqn.diag(), TEqn.upper(), TEqn.upper(),
+                withSources(TEqn.source())(),
                 TEqn.internalCoeffs(), TEqn.boundaryCoeffs(),
                 solids_[s], offset_[s + 1], skip
             );
@@ -927,8 +1041,8 @@ void Foam::conjugateEnergy::assemble
 
             region
             (
-                diag, solidUpper_[s], solidUpper_[s], source, ic, bc,
-                mesh, offset_[s + 1], skip
+                diag, solidUpper_[s], solidUpper_[s], withSources(source)(),
+                ic, bc, mesh, offset_[s + 1], skip
             );
         }
     }
@@ -937,21 +1051,21 @@ void Foam::conjugateEnergy::assemble
     // Interfaces: series conductance between the two cells of each pair.
     for (const interface& ifc : ifaces_)
     {
-        const scalarField hF(interfaceHF(ifc, alphaEff));
+        const scalarField hA(hAPairs(ifc, alphaEff));
         auto G = [&](label pair)
         {
-            return ifc.magSf[pair]/(1.0/hF[ifc.pairF[pair]] + 1.0/ifc.hS[pair]);
+            return ifc.magSf[pair]/(1.0/hA[pair] + 1.0/ifc.hB[pair]);
         };
         // two contributions per local face of each side: G, -G
         scatterSegment
         (
-            k, 2*ifc.fluidFace.size(),
-            [&](label j) { const scalar g = G(ifc.fluidPair[j/2]); return (j % 2) ? -g : g; }
+            k, 2*ifc.faceA.size(),
+            [&](label j) { const scalar g = G(ifc.pairOfA[j/2]); return (j % 2) ? -g : g; }
         );
         scatterSegment
         (
-            k, 2*ifc.solidFace.size(),
-            [&](label j) { const scalar g = G(ifc.solidPair[j/2]); return (j % 2) ? -g : g; }
+            k, 2*ifc.faceB.size(),
+            [&](label j) { const scalar g = G(ifc.pairOfB[j/2]); return (j % 2) ? -g : g; }
         );
     }
 
@@ -1457,23 +1571,23 @@ void Foam::conjugateEnergy::solve
     }
     for (const interface& ifc : ifaces_)
     {
-        const fvPatch& pF = fluid_.boundary()[ifc.fluidPatch];
-        const fvPatch& pS = solids_[ifc.solid].boundary()[ifc.solidPatch];
-        const scalarField hF(interfaceHF(ifc, alphaEff));
-        const scalarField Ta(allFaces(scalarField(Tf_.primitiveField(), pF.faceCells())));
-        const scalarField Tb(allFaces(scalarField(Ts_[ifc.solid].primitiveField(), pS.faceCells())));
+        const fvPatch& pA = regionMesh(ifc.rA).boundary()[ifc.pA];
+        const fvPatch& pB = regionMesh(ifc.rB).boundary()[ifc.pB];
+        const scalarField hA(hAPairs(ifc, alphaEff));
+        const scalarField Ta(allFaces(scalarField(regionT(ifc.rA).primitiveField(), pA.faceCells())));
+        const scalarField Tb(allFaces(scalarField(regionT(ifc.rB).primitiveField(), pB.faceCells())));
         auto Tw = [&](label k)
         {
-            const scalar h1 = hF[ifc.pairF[k]];
-            const scalar h2 = ifc.hS[k];
-            return (h1*Ta[ifc.pairF[k]] + h2*Tb[ifc.pairS[k]])/(h1 + h2);
+            const scalar h1 = hA[k];
+            const scalar h2 = ifc.hB[k];
+            return (h1*Ta[ifc.pairA[k]] + h2*Tb[ifc.pairB[k]])/(h1 + h2);
         };
-        scalarField tF(pF.size(), 0.0);
-        scalarField tS(pS.size(), 0.0);
-        forAll(ifc.fluidFace, i) tF[ifc.fluidFace[i]] = Tw(ifc.fluidPair[i]);
-        forAll(ifc.solidFace, i) tS[ifc.solidFace[i]] = Tw(ifc.solidPair[i]);
-        Tf_.boundaryFieldRef()[ifc.fluidPatch] == tF;
-        Ts_[ifc.solid].boundaryFieldRef()[ifc.solidPatch] == tS;
+        scalarField tA(pA.size(), 0.0);
+        scalarField tB(pB.size(), 0.0);
+        forAll(ifc.faceA, i) tA[ifc.faceA[i]] = Tw(ifc.pairOfA[i]);
+        forAll(ifc.faceB, i) tB[ifc.faceB[i]] = Tw(ifc.pairOfB[i]);
+        regionT(ifc.rA).boundaryFieldRef()[ifc.pA] == tA;
+        regionT(ifc.rB).boundaryFieldRef()[ifc.pB] == tB;
     }
     Tf_.correctBoundaryConditions();
     forAll(Ts_, s)

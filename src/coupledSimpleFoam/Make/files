@@ -12,6 +12,7 @@ amgxCommon.C
 amgxCoupledSolver.C
 amgxLduSolver.C
 conjugateEnergy.C
+multiRegionCase.C
 coupledSimpleFoam.C
 
 EXE = $(FOAM_USER_APPBIN)/coupledSimpleFoam

@@ -26,6 +26,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `foamMultiRun` cases run unchanged. With no `-region`, a `controlDict` with `regionSolvers` (one
+  `fluid`, any number of `solid` regions) selects the conjugate mode:
+  - the fluid's `thermoType` (`rhoConst`, `const` transport) gives nu, `rhoCp` and `Pr`;
+  - `p_rgh` is read in place of `p` and written back in Pa, with `p`;
+  - `coupledTemperature` interface patches are accepted between any two regions, and solid-solid
+    interfaces are part of the same temperature system;
+  - `heatSource` fvModels in solids are included;
+  - `div(phi,h)` serves as the temperature scheme.
+
+  On OpenFOAM's 3-region `multiRegion/CHT/heatedDuct` (new tutorial `foamMultiRunHeatedDuct`) it
+  converges in 15 iterations: 6.4 s on 1 rank and 2.6 s on 8, against steady `foamMultiRun`'s
+  100.1 s and 25.9 s. Temperatures agree with `foamMultiRun` to 0.05 K in the solids and 0.3 K in
+  the fluid. Several fluid regions are not supported yet.
+
 - `preconditioner blockAMG`, now the PETSc default unless a case gives `petscOptions`: a CPU port of
   gpuSimpleFoam's block aggregation AMG for the coupled 4x4 blocks (pairwise aggregation on the
   pressure couplings, K-cycle, single-precision block-Jacobi smoothing, 10-float blocks where no

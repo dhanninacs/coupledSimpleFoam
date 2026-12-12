@@ -93,6 +93,13 @@ Nu = 7.54.
   without PETSc), or on one GPU (`AmgX`). On the 590k-cell case in
   [`doc/CPU-HPC.md`](doc/CPU-HPC.md) it is 4-7x faster than `foamMultiRun` on
   1, 4 and 8 cores.
+- **`foamMultiRun` cases, unchanged.** With no `-region`, a case whose
+  `controlDict` has `regionSolvers` (one `fluid` region, any number of `solid`
+  ones) runs as it is: the fluid from its `thermoType` (constant rho, Cp, mu,
+  Pr), `p_rgh`, `coupledTemperature` interfaces between any two regions
+  (solid-solid included), and `heatSource` fvModels in the solids. OpenFOAM's
+  3-region `heatedDuct` tutorial is the [`foamMultiRunHeatedDuct`](tutorials/foamMultiRunHeatedDuct/)
+  tutorial; see [`doc/USAGE.md`](doc/USAGE.md) section 9.8.
 - **Linear-algebra backends.** Eigen `SparseLU` / `BiCGSTAB` for serial
   runs, PETSc `MATMPIAIJ` + `KSP` for MPI, AmgX for one NVIDIA GPU. The backend is a runtime keyword, not
   a build variant, and the parallel result reproduces the serial one to 1e-10 or
@@ -317,7 +324,7 @@ selection procedure and the full limitation list are in
 | [`doc/DEVELOPMENT.md`](doc/DEVELOPMENT.md) | Code layout, the OpenFOAM 14 API notes the implementation depends on, and how to add a backend |
 | [`doc/REFERENCES.md`](doc/REFERENCES.md) | Literature and software references |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Build, test and pull-request conventions |
-| [`tutorials/`](tutorials/) | Eight self-contained cases: `cavity` (laminar, pressure pinning), `stripChannel` (2-D interrupted-fin channel, the primary regression case), `finnedDuct` (3-D duct with a fin and symmetry planes), `stripChannelRAS` (the RANS demonstration), `heatedDuct` (heat transfer, and the Nu = 7.54 physics gate), `porousBlockage` (`fvModels`/`fvConstraints`), `functionObjects` (runtime function objects and residuals), `cyclicConjugate` (cyclic patches in the conjugate temperature system) |
+| [`tutorials/`](tutorials/) | Nine self-contained cases: `cavity` (laminar, pressure pinning), `stripChannel` (2-D interrupted-fin channel, the primary regression case), `finnedDuct` (3-D duct with a fin and symmetry planes), `stripChannelRAS` (the RANS demonstration), `heatedDuct` (heat transfer, and the Nu = 7.54 physics gate), `porousBlockage` (`fvModels`/`fvConstraints`), `functionObjects` (runtime function objects and residuals), `cyclicConjugate` (cyclic patches in the conjugate temperature system), `foamMultiRunHeatedDuct` (OpenFOAM's 3-region CHT tutorial run unchanged) |
 | [`tools/`](tools/) | `compare_fields.py`, a cell-by-cell field comparison for structured 2-D meshes, `heated_duct_nusselt.py`, the Nusselt-number post-processor for `heatedDuct`, and a small independent Python finite-volume implementation of the same algorithm used as a cross-check |
 
 ## If it stalls or diverges

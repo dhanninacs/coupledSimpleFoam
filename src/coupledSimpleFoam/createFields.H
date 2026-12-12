@@ -37,19 +37,137 @@ Description
 
 \*---------------------------------------------------------------------------*/
 
-Info<< "Reading field p\n" << endl;
-volScalarField p
+// The kinematic pressure p.  A foamMultiRun fluid region (a thermoType in
+// its physicalProperties) carries p_rgh in Pa instead: p is p_rgh/rho, every
+// fixed-value p_rgh patch stays fixedValue and every other non-constraint
+// patch becomes zeroGradient, and writeMultiRegionPressure() writes p_rgh and
+// p = p_rgh + rho*(g & C) in Pa at each write time (multiRegionCase.H).
+autoPtr<volScalarField> pPtr;
+autoPtr<volScalarField> p_rghPtr;
+const dimensionedScalar rhoFluid("rho", dimDensity, multiRegion.rho);
+if (multiRegion.thermoFluid)
+{
+    Info<< "Reading field p_rgh\n" << endl;
+    p_rghPtr.reset
+    (
+        new volScalarField
+        (
+            IOobject
+            (
+                "p_rgh",
+                runTime.name(),
+                mesh,
+                IOobject::MUST_READ,
+                IOobject::NO_WRITE
+            ),
+            mesh
+        )
+    );
+    const volScalarField& prgh = p_rghPtr();
+    wordList types(mesh.boundary().size());
+    forAll(types, pi)
+    {
+        const bool constraint = mesh.boundary()[pi].constraint();
+        if (constraint)
+        {
+            types[pi] = mesh.boundary()[pi].type();
+        }
+        else if (prgh.boundaryField()[pi].fixesValue())
+        {
+            types[pi] = fixedValueFvPatchScalarField::typeName;
+        }
+        else
+        {
+            types[pi] = zeroGradientFvPatchScalarField::typeName;
+        }
+        if (!constraint)
+        {
+            Info<< "    p_rgh patch " << mesh.boundary()[pi].name() << " ("
+                << prgh.boundaryField()[pi].type() << "): kinematic p "
+                << types[pi] << endl;
+        }
+    }
+    Info<< endl;
+    pPtr.reset
+    (
+        new volScalarField
+        (
+            IOobject
+            (
+                "p",
+                runTime.name(),
+                mesh,
+                IOobject::NO_READ,
+                IOobject::NO_WRITE
+            ),
+            prgh/rhoFluid,
+            types
+        )
+    );
+}
+else
+{
+    Info<< "Reading field p\n" << endl;
+    pPtr.reset
+    (
+        new volScalarField
+        (
+            IOobject
+            (
+                "p",
+                runTime.name(),
+                mesh,
+                IOobject::MUST_READ,
+                IOobject::AUTO_WRITE
+            ),
+            mesh
+        )
+    );
+}
+volScalarField& p = pPtr();
+
+// p_rgh and p in Pa, for a foamMultiRun fluid region, at write times
+const uniformDimensionedVectorField gField
 (
     IOobject
     (
-        "p",
-        runTime.name(),
+        "g",
+        runTime.constant(),
         mesh,
-        IOobject::MUST_READ,
-        IOobject::AUTO_WRITE
+        IOobject::READ_IF_PRESENT,
+        IOobject::NO_WRITE,
+        false
     ),
-    mesh
+    dimensionedVector(dimAcceleration, Zero)
 );
+auto writeMultiRegionPressure = [&]()
+{
+    if (!p_rghPtr.valid() || !runTime.writeTime())
+    {
+        return;
+    }
+    volScalarField& prgh = p_rghPtr();
+    prgh.primitiveFieldRef() = rhoFluid.value()*p.primitiveField();
+    forAll(prgh.boundaryField(), pi)
+    {
+        prgh.boundaryFieldRef()[pi] == rhoFluid.value()*p.boundaryField()[pi];
+    }
+    prgh.write();
+    volScalarField pPa
+    (
+        IOobject
+        (
+            "p",
+            runTime.name(),
+            mesh,
+            IOobject::NO_READ,
+            IOobject::NO_WRITE,
+            false
+        ),
+        prgh + rhoFluid*(gField & mesh.C())
+    );
+    pPa.write();
+};
 
 Info<< "Reading field U\n" << endl;
 volVectorField U
@@ -106,11 +224,29 @@ Foam::fvConstraints& fvConstraints(Foam::fvConstraints::New(mesh));
 
 Info<< "Constructing viscosity and momentum transport models" << nl << endl;
 
-autoPtr<viscosityModel> viscosity(viscosityModel::New(mesh));
+// A foamMultiRun fluid region describes the fluid by a thermoType: its
+// constant nu = mu/rho, with no viscosityModel (multiRegionCase.H)
+autoPtr<viscosityModel> viscosity;
+autoPtr<Foam::viscosity> multiRegionViscosity;
+if (multiRegion.thermoFluid)
+{
+    multiRegionViscosity.reset
+    (
+        new constantNuViscosity(mesh, multiRegion.mu/multiRegion.rho)
+    );
+}
+else
+{
+    viscosity = viscosityModel::New(mesh);
+}
+const Foam::viscosity& fluidViscosity =
+    viscosity.valid()
+  ? static_cast<const Foam::viscosity&>(viscosity())
+  : multiRegionViscosity();
 
 autoPtr<incompressible::momentumTransportModel> momentumTransport
 (
-    incompressible::momentumTransportModel::New(U, phi, viscosity)
+    incompressible::momentumTransportModel::New(U, phi, fluidViscosity)
 );
 
 // Update the derived fields (nut from the wall functions for a RAS model,

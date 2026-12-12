@@ -67,6 +67,12 @@ solid regions with `kappa` in `constant/<solid>/physicalProperties`
 `<solid>_to_<fluid>` conformal and `fixedValue` (the solve sets them to the
 interface temperature). Run `coupledSimpleFoam -region fluid`.
 
+A case laid out for `foamMultiRun` runs with no `-region` and no change: the
+regions come from `regionSolvers`, solid-solid interfaces (`<a>_to_<b>`) and
+`heatSource` fvModels in the solids are part of the same system, and
+`coupledTemperature` interface patches are accepted. See `doc/USAGE.md`
+section 9.8.
+
 ## AmgX for any OpenFOAM solver (transient runs, mesh changes)
 
 `src/amgxSolvers` builds the scalar AmgX solver as a library, `libamgxSolvers`

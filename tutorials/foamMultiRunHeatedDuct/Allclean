@@ -1,0 +1,6 @@
+#!/bin/sh
+cd "${0%/*}" || exit 1
+# Everything here is copied from $FOAM_TUTORIALS by Allrun, except the scripts
+# and the README
+find . -mindepth 1 -maxdepth 1 ! -name Allrun ! -name Allclean ! -name README.md \
+    -exec rm -rf {} +

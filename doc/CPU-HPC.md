@@ -100,7 +100,7 @@ The research and the baseline reorder the steps in the roadmap. New order, with 
 | 2 | **4.5b Parallel conjugate assembly** (done, section 4) | The same solve then runs on N ranks; no patch pair has to stay on one processor (the ESI limit) | cht on 8 ranks faster than `foamMultiRun` on 8 |
 | 3 | **4.4 Case-aware defaults** (done, section 4) | The cavity's 100 outer iterations; one recipe does not fit closed and through-flow cases | cavity converges in under 30 outer iterations with no hand tuning |
 | 4 | **4.3 CPU block AMG** (done, section 4) (port of gpuAMG, FP32 cycle inside FP64 Krylov) | 56-95% of every iteration is the p-U solve, and its scaling is the cap | p-U solve 2x faster than the fieldsplit recipe on 1 and 8 ranks |
-| 5 | **4.6 Multi-region**, reading `foamMultiRun`'s layout | Builds on 4.5; monolithic is the consensus beyond two regions | a 3-region public case runs unchanged from `foamMultiRun`'s files |
+| 5 | **4.6 Multi-region** (one fluid region done, section 4), reading `foamMultiRun`'s layout | Builds on 4.5; monolithic is the consensus beyond two regions | a 3-region public case runs unchanged from `foamMultiRun`'s files |
 | 6 | **4.2 Assembly**, MPI + OpenMP | Only 5-8% today; worth it once the solves shrink | assembly under 3% of an iteration |
 | 7 | **4.7 Small cases**, **4.8 cluster recipes** and a multi-node scaling run | Needs a cluster; the single-node baseline above is the reference | 1-4 node table in this file |
 
@@ -257,3 +257,52 @@ is again the lever.
 
 On this machine the coupled method's conjugate mode is now 4-7x faster than `foamMultiRun` at
 every rank count measured; before step 4.5 it was 2.5x slower on one core and could not run on more.
+
+### 4.6 `foamMultiRun` cases, unchanged
+
+With no `-region`, a `controlDict` with `regionSolvers` now selects the conjugate mode:
+
+- one `fluid` region and any number of `solid` ones;
+- the fluid from its `thermoType` (`rhoConst` and `const` transport: rho, Cp, mu, Pr);
+- `p_rgh` in place of `p`;
+- `coupledTemperature` interfaces between any two regions, so a solid-solid interface joins the
+  same temperature system;
+- `heatSource` fvModels in the solids, as right-hand-side terms;
+- `div(phi,h)` as the temperature convection scheme.
+
+It writes `p_rgh`, `p` and `T` as `foamMultiRun` does. `doc/USAGE.md` section 9.8 has the
+mapping. Several fluid regions (the roadmap's two-fluid case) are not done yet.
+
+Case: OpenFOAM 14's own `multiRegion/CHT/heatedDuct`, meshed by its `Allrun` and not changed.
+It has 124,800 cells: 40,560 water, 67,440 aluminium and 16,800 heater with 525 W, and one
+fluid-solid and one solid-solid interface. It is the new
+[`foamMultiRunHeatedDuct`](../tutorials/foamMultiRunHeatedDuct/) tutorial.
+
+The reference is `foamMultiRun` in steady mode (`steadyState` in every region, the relaxation of
+OpenFOAM's steady `shellAndTubeHeatExchanger` tutorial: `p_rgh` 0.7, U 0.3, h 0.7), timed to the
+first write within 0.1 K of its own final state. The tutorial's transient settings (Co 1) never
+settle: after 600 s of simulated time T was still 100 K off and U oscillating. i9-13900, idle:
+
+| Ranks | coupledSimpleFoam | `foamMultiRun`, steady | Speed-up |
+| --- | ---: | ---: | ---: |
+| 1 | **6.4 s** (15 iterations) | 100.1 s (2300) | 15.6x |
+| 4 | **2.9 s** (15) | - | - |
+| 8 | **2.6 s** (15) | 25.9 s (2300) | 10.0x |
+
+How close the answers are, against `foamMultiRun`'s transient run converged to a steady state
+(tight time steps, t = 300 and 450 s identical to 1e-9):
+
+- the solid temperatures agree to 0.05 K (means 0.02 K apart) over a 113 K range;
+- the fluid temperature agrees to 0.3 K maximum and 0.04 K rms;
+- U agrees to 0.2% rms.
+
+The largest U difference, 1%, is in the first cells at the velocity inlet, where `foamMultiRun`'s
+`fixedFluxPressure` and this solver's zero-gradient p differ. `foamMultiRun`'s own steady mode
+lands further from its transient answer: 0.7 K and 2.7% in U.
+
+The heat crossing into the fluid equals the heater's 525 W to 4e-7, and the 4-rank run gives
+the same heat balance digit for digit.
+
+Parallel runs of this solver are not bit-reproducible: `stripChannel` on 4 ranks takes 35 or 36
+outer iterations and lands between 0.7928478 and 0.7928485, with and without this step. Serial
+runs are bit-reproducible.

@@ -29,13 +29,19 @@ Description
     the solids' -laplacian(kappa,T) (kappa from constant/<solid>/
     physicalProperties, mixture/transport/kappa).  Boundary coefficients of
     every non-interface patch are added as fvMatrix::solve adds them.  An
-    interface face pair (fluid patch <fluid>_to_<solid>, solid patch
-    <solid>_to_<fluid>, matched by face centre) adds the series conductance
-        G = |Sf| / (1/(k_f*delta_f) + 1/(k_s*delta_s))
+    interface face pair (patch <a>_to_<b> of region a and <b>_to_<a> of region
+    b, fluid-solid or solid-solid, matched by face centre) adds the series
+    conductance
+        G = |Sf| / (1/(k_a*delta_a) + 1/(k_b*delta_b))
     between its two cells - the discrete form of continuous temperature and
     heat flux at the interface, which is what coupledTemperature converges
-    to.  After the solve the interface patches (fixedValue in the case) are
-    set to the interface temperature, so post-processing sees it.
+    to.  After the solve the interface patches (fixedValue, or
+    coupledTemperature in a foamMultiRun case) are set to the interface
+    temperature, so post-processing sees it.
+
+    A heatSource in constant/<solid>/fvModels (q in W/m^3 or Q in W, over its
+    cellZone or all cells) is added to that solid's rows; any other fvModel
+    in a solid is refused.
 
     Runs on one rank with any conjugateSolver, and under -parallel with
     conjugateSolver PETSc: rows are numbered rank by rank, processor patches
@@ -65,25 +71,29 @@ class conjugateEnergy
 {
     struct interface
     {
-        label solid;
-        label fluidPatch;
-        label solidPatch;
-        //- Face pairs k, matched by face centre over all ranks: the fluid
-        //  and solid face of pair k in the rank-ordered concatenation of
-        //  the patch's faces, the global rows of their cells, and the
-        //  constant solid conductance kappa*deltaCoeff and face area
-        labelList pairF;
-        labelList pairS;
-        std::vector<int> gidF;
-        std::vector<int> gidS;
-        scalarField hS;
+        //- The two regions (0 = fluid, s + 1 = solid s; rA < rB) and their
+        //  interface patches
+        label rA;
+        label rB;
+        label pA;
+        label pB;
+        //- Face pairs k, matched by face centre over all ranks: the A and B
+        //  face of pair k in the rank-ordered concatenation of the patch's
+        //  faces, the global rows of their cells, the constant conductance
+        //  kappa*deltaCoeff of each solid side, and the face area
+        labelList pairA;
+        labelList pairB;
+        std::vector<int> gidA;
+        std::vector<int> gidB;
+        scalarField hA;
+        scalarField hB;
         scalarField magSf;
-        //- The pairs whose fluid (solid) face is on this rank: the local
-        //  patch face and the pair
-        labelList fluidFace;
-        labelList fluidPair;
-        labelList solidFace;
-        labelList solidPair;
+        //- The pairs whose A (B) face is on this rank: the local patch face
+        //  and the pair
+        labelList faceA;
+        labelList pairOfA;
+        labelList faceB;
+        labelList pairOfB;
     };
 
     fvMesh& fluid_;
@@ -98,6 +108,11 @@ class conjugateEnergy
     PtrList<fvMesh> solids_;
     PtrList<volScalarField> Ts_;
     scalarList kappa_;
+    //- Each solid's heat sources from its fvModels, in W per cell (empty
+    //  when it has none)
+    List<scalarField> heatSource_;
+    //- The fluid's div(phi,T) scheme name (multiRegionCase::TdivScheme)
+    const word TdivScheme_;
     List<interface> ifaces_;
 
     //- Row offset of each region (0 = fluid, 1.. = solids) and the total,
@@ -171,9 +186,23 @@ class conjugateEnergy
     scalar tKrylov_;
 
     void matchInterfaces();
-    //- rhoCp*alphaEff*deltaCoeff of the fluid side of every pair's face,
-    //  indexed like interface::pairF (all ranks)
-    tmp<scalarField> interfaceHF(const interface& ifc, const volScalarField& alphaEff) const;
+    void readHeatSources();
+    //- Region r's mesh and temperature (0 = fluid, s + 1 = solid s)
+    const fvMesh& regionMesh(const label r) const
+    {
+        return r == 0 ? fluid_ : solids_[r - 1];
+    }
+    volScalarField& regionT(const label r)
+    {
+        return r == 0 ? Tf_ : Ts_[r - 1];
+    }
+    const volScalarField& regionT(const label r) const
+    {
+        return r == 0 ? Tf_ : Ts_[r - 1];
+    }
+    //- The conductance of each side of every pair, indexed by pair: the
+    //  fluid side's rhoCp*alphaEff*deltaCoeff, or a solid's constant one
+    tmp<scalarField> hAPairs(const interface& ifc, const volScalarField& alphaEff) const;
     void buildPattern();
     //- Mark the end of a contribution segment (buildPattern)
     void endSegment(const size_t nContrib);

@@ -2202,8 +2202,9 @@ That is also precisely the limit of what is supported here:
   For a wall-resolved RANS mesh this is fine; for a wall-function mesh in
   forced convection expect a wall heat flux that is systematically off, and
   calibrate against data before trusting it.
-- **No conjugate heat transfer, no radiation, no thermal `fvModels`.** A solid
-  region, a volumetric heat source and a radiation model are all absent.
+- **No radiation, and no thermal `fvModels` in the fluid.** Solid regions,
+  with heat sources in them, are the conjugate mode (section 9.8 and
+  [doc/GPU-AMGX.md](GPU-AMGX.md)).
 
 If any of those matter, this is the wrong solver: use a thermal solver module
 under `foamRun`.
@@ -2345,6 +2346,54 @@ This changed no reported digit of the temperature field and was worth a factor
 of 1.3 on the coupled solver. It matters far more to a segregated run, which
 repeats the waste once per SIMPLE iteration: the same change was worth a factor
 of 2.2 there. See [doc/BENCHMARKS.md](BENCHMARKS.md) section 9.5.
+
+### 9.8 Running a `foamMultiRun` case unchanged
+
+A conjugate case written for `foamMultiRun` runs as it is. With no `-region`
+option, a `controlDict` that has `regionSolvers` selects this mode:
+
+```c++
+regionSolvers
+{
+    fluid   fluid;      // or incompressibleFluid: exactly one fluid region
+    metal   solid;      // any number of solid regions
+    heater  solid;
+}
+```
+
+```sh
+splitMeshRegions -cellZones all -defaultRegion fluid
+coupledSimpleFoam                      # serial
+decomposePar -allRegions
+mpirun -np 4 coupledSimpleFoam -parallel
+```
+
+What is read, and what it becomes:
+
+| Case entry | Used as |
+|---|---|
+| `constant/<fluid>/physicalProperties` with `thermoType` | `equationOfState rhoConst` and `transport const` are required. rho, Cp (or Cv), mu and Pr give nu = mu/rho, `rhoCp` and `Pr`. Anything else (a perfect gas, Sutherland) stops the run, because this solver is incompressible with constant properties. |
+| `0/<fluid>/p_rgh` | read in place of `p`, divided by rho. A fixed-value patch stays fixed-value; every other non-constraint patch (`fixedFluxPressure`, `calculated`) becomes zero-gradient. The log lists each mapping. |
+| `constant/<fluid>/g` | only to write `p = p_rgh + rho*(g & C)`; buoyancy is not modelled. |
+| `coupledTemperature` on `<a>_to_<b>` patches | the interfaces, between any two regions. A solid-solid interface is part of the same temperature system. `thicknessLayers`, `kappaLayers`, `qs`, `Qs`, `h` and radiation (`qr`) are refused. |
+| `constant/<solid>/fvModels`, `type heatSource` | `q` in W/m^3 or `Q` in W, over a `cellZone` or `all` cells, added to that solid's equation. Any other fvModel is refused. |
+| `div(phi,h)` in the fluid's `fvSchemes` | the scheme for `div(phi,T)` when the case has no `div(phi,T)` entry. |
+
+`COUPLED` is optional. It gets `solveEnergy yes`, `solidRegions` from
+`regionSolvers`, and `rhoCp` and `Pr` from the fluid, unless it sets them
+itself. At each write it writes `p_rgh` and `p` in Pa, as `foamMultiRun` does,
+and `T` in every region.
+
+The answer is the steady state that `foamMultiRun`'s transient run tends to.
+On OpenFOAM's `multiRegion/CHT/heatedDuct` (the
+[`foamMultiRunHeatedDuct`](../tutorials/foamMultiRunHeatedDuct/) tutorial):
+
+- the solid temperatures agree to 0.05 K;
+- the fluid temperature agrees to 0.3 K maximum and 0.04 K rms;
+- U agrees to 0.2% rms.
+
+The largest U difference, 1%, is in the inlet cells. There `foamMultiRun`'s
+`fixedFluxPressure` and this solver's zero-gradient p differ.
 
 
 ## 10. Troubleshooting index
