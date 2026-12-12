@@ -89,8 +89,8 @@ patch faces `inlet` 48, `outlet` 48, `walls` 480, `fins` 324, `frontAndBack`
 ## How to run it
 
 ```sh
-./Allrun-parallel    # recommended: decomposePar + MPI + reconstructPar, PETSc
-./Allrun             # serial, Eigen SparseLU
+./Allrun             # serial, PETSc
+./Allrun-parallel    # decomposePar + MPI + reconstructPar, PETSc
 ./Allclean
 ```
 
@@ -120,16 +120,16 @@ deletes `constant/polyMesh/sets` after `subsetMesh`, without which
 
 Verified with OpenFOAM 14 (build `14-7b05503f98a8`):
 
-| Quantity | Serial (Eigen SparseLU) | 4 ranks (PETSc) |
-|---|---|---|
-| Coupled outer iterations | **146** | **140** |
-| Inlet-to-outlet Δp | **0.79309206** | **0.79309196** |
+| Quantity | Serial (PETSc) | 4 ranks (PETSc) | Serial, `linearSolver SparseLU;` |
+|---|---|---|---|
+| Coupled outer iterations | **146** | **140** | **146** |
+| Inlet-to-outlet Δp | **0.7930921** | **0.79309196** | **0.79309206** |
 
-Both Δp values agree to 7 significant figures. Unlike the laminar cases,
+All three Δp values agree to 7 significant figures. Unlike the laminar cases,
 neither the iteration count nor the last digits of Δp are identical between
-serial and parallel: the operator changes with `nut` between outer iterations,
-so the small difference between an exact direct solve and a PETSc solve at
-`relTol 1e-8` shifts the path slightly, and repeated 4-rank runs vary in the
+runs: the operator changes with `nut` between outer iterations, so the small
+difference between an exact direct solve and a PETSc solve at `relTol 1e-8`,
+or between serial and parallel PETSc, shifts the path slightly, and repeated 4-rank runs vary in the
 eighth digit of Δp. Treat the counts as *approximately* 130–150 and Δp as
 **0.793092 ± 1e-6**; only a larger departure indicates a real change.
 
@@ -160,8 +160,9 @@ geometry, `../stripChannel`, converges in 25 coupled iterations to Δp =
 
 ## Runtime
 
-About a minute. On an idle machine the 4-rank PETSc run takes roughly 9 s and
-the serial Eigen SparseLU run roughly 70 s, with meshing around 2 s on top.
+Seconds. On an idle machine the serial run takes about 13 s and the 4-rank run
+roughly 9 s; the serial direct solve (`linearSolver SparseLU;`) takes about
+46 s. Meshing is around 2 s on top.
 Expect several-fold inflation on a loaded machine; these are orders of
 magnitude, not benchmarks.
 

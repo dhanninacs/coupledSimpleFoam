@@ -87,8 +87,9 @@ coupled assembly check: sum|div(phi)| = ...
 ```
 
 which stays at the precision the linear solve was asked for: order 1e-15 with
-the serial direct backend, order 1e-13 with the PETSc iterative backend at
-the default `relTol 1e-12` on the laminar cases, order 1e-9 on the RANS case. A value that
+the direct backend (`linearSolver SparseLU;`), order 1e-7 to 1e-9 with the
+PETSc defaults, which solve each outer iteration only to an adaptive inner
+tolerance. A value that
 drifts upward across iterations means the block assembly, not the flow, is
 wrong. It is the cheapest smoke test in the log.
 
@@ -103,9 +104,10 @@ block system:
 | `BiCGSTAB` | Eigen iterative, IncompleteLUT preconditioner | serial only |
 | `PETSc` | `MATMPIAIJ` + KSP | MPI |
 
-**With the key omitted the solver picks `SparseLU` in serial and `PETSc` under
-MPI.** The four other cases leave it out for exactly that reason: one
-case directory then runs both ways unchanged. `cavity` sets it explicitly,
+**With the key omitted the solver picks `PETSc`, except for a serial run on a
+mesh of at most 1000 cells in 2D or 500 in 3D, where `SparseLU` is as fast and
+exact.** The four flow-through cases leave it out for that reason: one case
+directory then runs both ways unchanged. `cavity` sets it explicitly,
 because it is the case that documents the key — which is also why `cavity` is a
 serial tutorial. Naming a serial Eigen backend in a parallel run is a fatal
 error with an explicit message, and so is asking for `PETSc` from a build that
@@ -160,21 +162,25 @@ Every value below is measured, not estimated.
 | Case | Cells | Unknowns | Coupled iterations (serial / 4 ranks) | Δp, m²/s² (serial / 4 ranks) | Segregated SIMPLE |
 |---|---|---|---|---|---|
 | `cavity` | 4 096 | 16 384 | 12 / — | pressure pinned, no Δp | 755 iterations |
-| `stripChannel` | 10 920 | 43 680 | 25 / 36 | 0.79284956 / 0.79284829 | 195 iterations, 0.79590565 |
-| `finnedDuct` | 12 048 | 48 192 | 16 / 22 | 0.5413873 / 0.54138671 | 72 iterations, 0.54431523 |
-| `stripChannelRAS` | 10 920 | 43 680 | 146 / 140 | 0.79309206 / 0.79309196 | 195 iterations, 0.79615726 |
-| `heatedDuct` | 8 000 | 32 000 | 11 / 11 | 13.0918221595 / 13.0918221595 | 177 iterations, 13.1185022898 |
+| `stripChannel` | 10 920 | 43 680 | 36 / 36 | 0.79284798 / 0.79284829 | 195 iterations, 0.79590565 |
+| `finnedDuct` | 12 048 | 48 192 | 22 / 22 | 0.54138687 / 0.54138671 | 72 iterations, 0.54431523 |
+| `stripChannelRAS` | 10 920 | 43 680 | 146 / 140 | 0.7930921 / 0.79309196 | 195 iterations, 0.79615726 |
+| `heatedDuct` | 8 000 | 32 000 | 16 / 17 | 13.0918240044 / 13.0918239536 | 177 iterations, 13.1185022898 |
 
-`heatedDuct` additionally reports a wall heat flux of 1.7944553015 K m³/s and a
+With `linearSolver SparseLU;` the serial runs are the exact direct solve:
+`stripChannel` 25 iterations and 0.79284956, `finnedDuct` 16 and 0.5413873,
+`stripChannelRAS` 146 and 0.79309206, `heatedDuct` 11 and 13.0918221595.
+
+`heatedDuct` additionally reports a wall heat flux of 1.79445532631 K m³/s and a
 Nusselt number of 7.5416 at x = 8.975 m against the exact parallel-plate value
 of 7.5407.
 
-The serial runs use the exact direct solve. Under MPI the cases leave the
-linear solver to the defaults chosen for PETSc (pseudo-time damping, an
+Serial and parallel runs alike leave the linear solver to the defaults chosen
+for PETSc (pseudo-time damping, an
 adaptive inner tolerance, preconditioner reuse, the blockAMG preconditioner),
 which take more outer
-iterations but each is far cheaper; the parallel pressure drops agree with the
-serial ones to 6 significant digits. The serial figures are the reproducible
+iterations but each is far cheaper; the pressure drops agree with the
+direct-solve ones to 6 significant digits. The serial figures are the reproducible
 ones.
 
 Each case README states its own tolerance. `cavity`, `stripChannel` and

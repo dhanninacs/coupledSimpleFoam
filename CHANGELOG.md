@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- A serial run picks the SparseLU direct solver only on meshes of at most 1,000 cells in 2-D
+  and 500 in 3-D (was 20,000), and PETSc above that. The direct solve's fill-in grows so fast in
+  3-D that a 14k-cell cavity took 254 s for 3 outer iterations where PETSc converges in 5.5 s,
+  and the shipped tutorials ran 3-100x faster (finnedDuct 232 s to 2.0 s, stripChannelRAS 46 s to
+  13 s). Their serial reference values in `Allrun` and the READMEs are now PETSc's; each README
+  gives the direct-solve values too, which `linearSolver SparseLU;` reproduces
+  (`doc/CPU-HPC.md` section 4.7).
 - Outer iterations are 6-8% faster (512k-cell cavity, 1 and 8 ranks). Each cell's own block of
   the p-U system is written once instead of once per face, which cut the entries from 51M to
   35M, and the residual takes a single pass in parallel too, with off-rank values looked up once

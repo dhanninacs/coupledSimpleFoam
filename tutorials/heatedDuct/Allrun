@@ -103,15 +103,15 @@ echo "--------------------------------------------------------------------"
 grep -m1 "Pressure level:"     "$log" | sed 's/^/  /'
 grep -m1 "Coupled p-U system:" "$log" | sed 's/^/  /'
 grep -m1 "alphaEff = "         "$log" | sed 's/^ */  /'
-echo "  Outer iterations to convergence : $iters   (expected 11)"
-echo "  Inlet-to-outlet pressure drop   : $pIn m^2/s^2   (expected 13.0918221595)"
-echo "  Net wall heat flux              : $qWall K m^3/s   (expected 1.7944553015)"
-echo "  Energy-balance imbalance        : $imbal %   (expected of order 1e-9)"
+echo "  Outer iterations to convergence : $iters   (expected 16)"
+echo "  Inlet-to-outlet pressure drop   : $pIn m^2/s^2   (expected 13.0918240044)"
+echo "  Net wall heat flux              : $qWall K m^3/s   (expected 1.79445532631)"
+echo "  Energy-balance imbalance        : $imbal %   (expected below 1e-9)"
 echo "  Nusselt number at x = 8.975 m   : $nuLast   (expected 7.5416, exact 7.5407)"
 echo "--------------------------------------------------------------------"
 echo "$nusselt" | sed 's/^/  /'
 echo "===================================================================="
 
-[ "$iters" = "11" ] || echo "NOTE: iteration count differs from the reference value of 11."
+[ "$iters" = "16" ] || echo "NOTE: iteration count differs from the reference value of 16."
 
 #------------------------------------------------------------------------------

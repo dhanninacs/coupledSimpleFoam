@@ -15,10 +15,10 @@ underneath.
   `cavity`, this case has a pressure patch that fixes a value, so the solver
   takes the level from the patch and ignores `pRefCell`/`pRefValue`. It says so
   in the log: `Pressure level: set by fixedValue patch outlet`.
-- **Backend-agnostic assembly.** The same case directory runs serially on the
-  Eigen SparseLU direct backend and under MPI on PETSc, with no dictionary
-  change, and both reach the same answer in the same number of outer
-  iterations.
+- **Backend-agnostic assembly.** The same case directory runs serially and
+  under MPI on PETSc with no dictionary change, and both reach the same answer
+  to 6 digits. Adding `linearSolver SparseLU;` gives the exact serial direct
+  solve, the reference below.
 - **Inlet/outlet boundary conditions** with a reference quantity —
   inlet-to-outlet pressure drop — that is easy to check.
 
@@ -70,7 +70,7 @@ faces otherwise.
 ## How to run it
 
 ```sh
-./Allrun             # serial, Eigen SparseLU
+./Allrun             # serial, PETSc
 ./Allrun-parallel    # decomposePar + MPI + reconstructPar, PETSc
 ./Allclean
 ```
@@ -110,27 +110,32 @@ ranks:
 
 | Quantity | Serial | 4 ranks | Tolerance |
 |---|---|---|---|
-| Backend reported | `EigenSparseLU` | `PETSc` | — |
-| Coupled outer iterations | **25** | **36** | serial exact |
-| Inlet-to-outlet Δp | **0.79284956** | **0.79284829** | 6 digits between serial and parallel |
-| Final `sum\|div(phi)\|` | 8.6e-15 | ~5e-13 | order of magnitude |
+| Backend reported | `PETSc` | `PETSc` | — |
+| Coupled outer iterations | **36** | **36** | serial exact |
+| Inlet-to-outlet Δp | **0.79284798** | **0.79284829** | 6 digits between serial and parallel |
+| Final `sum\|div(phi)\|` | 3.7e-7 | of order 1e-7 | order of magnitude |
+
+With `linearSolver SparseLU;` the serial run is the exact direct solve:
+**25** outer iterations, Δp = **0.79284956**, `sum|div(phi)|` 8.6e-15. It is
+the reference the other figures are compared with, and takes about 7 s instead
+of 2 s.
 
 Segregated reference on the identical mesh and schemes: **195 iterations**,
 Δp = **0.79590565** m²/s². The two solvers agree on the pressure drop to
-**0.38 %**, with **7.8× fewer outer iterations** for the coupled solve. The 4-rank run uses the PETSc defaults chosen for an iterative
-backend (pseudo-time damping, adaptive inner tolerance), so it takes more
-outer iterations than the exact serial solve and agrees with it to 6 digits.
+**0.38 %**, with **7.8× fewer outer iterations** for the coupled solve. Both runs use the PETSc defaults chosen for an iterative
+backend (pseudo-time damping, adaptive inner tolerance), so they take more
+outer iterations than the exact direct solve and agree with it to 6 digits.
 
-`Allrun` prints these values and warns if the iteration count differs from 25.
+`Allrun` prints these values and warns if the iteration count differs from 36.
 
 The `sum|div(phi)|` difference between the two backends is expected and is not
-a discretisation difference: the serial direct solve is exact to round-off,
-while the PETSc iterative solve stops at the shipped default `relTol 1e-12`. Both are far below any
-level that affects the answer, as the identical pressure drop shows.
+a discretisation difference: the direct solve is exact to round-off, while the
+PETSc solve stops each outer iteration at the adaptive inner tolerance. Both
+are far below any level that affects the answer, as the pressure drop shows.
 
 ## Runtime
 
-Seconds. On an idle machine the serial solve takes about 3 s and the 4-rank run
+Seconds. On an idle machine the serial solve takes about 2 s and the 4-rank run
 about 3 s of wall clock, with meshing around 2 s on top. Both figures inflate
 several-fold on a loaded machine — quote them as an order of magnitude, not a
 benchmark. `doc/BENCHMARKS.md` is where measured timings belong.

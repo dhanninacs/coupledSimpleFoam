@@ -558,7 +558,7 @@ backend**; only the active backend reads them.
 | Key | Type | Default | Meaning and when to change it |
 | --- | --- | --- | --- |
 | `nOuterIterations` | `label` | `100` | Cap on outer (Picard) iterations. Laminar cases converge in 12-30, from a 4,096-cell cavity to a 2.15M-cell duct alike; RANS cases need several hundred, so raise it to ~1000 for RANS. The run writes its final state and reports `COUPLED did NOT converge` when the cap is hit. |
-| `linearSolver` | `word` | `PETSc` in a parallel run or above 20,000 cells (when built with PETSc), else `SparseLU` | Backend selection. `SparseLU` and `BiCGSTAB` are Eigen and **serial only** - requesting either in a parallel run is a fatal error. Requesting `PETSc` in a binary built without PETSc is a fatal error naming the fix. See section 3. |
+| `linearSolver` | `word` | `PETSc` when built with PETSc, except `SparseLU` for a serial run on a mesh of at most 1,000 cells in 2D or 500 in 3D | Backend selection. `SparseLU` and `BiCGSTAB` are Eigen and **serial only** - requesting either in a parallel run is a fatal error. Requesting `PETSc` in a binary built without PETSc is a fatal error naming the fix. See section 3. |
 | `pRefCell` | `label` | `0` | **Global** cell index (cell 0 lives on rank 0) whose continuity row becomes the identity row when the pressure level is not fixed by a boundary. Change it only to avoid pinning inside a degenerate cell. |
 | `pRefValue` | `scalar` | `0` | Value pinned at `pRefCell`. Used only when no `p` patch reports `fixesValue()`. |
 | `rhieChowFactor` | `scalar` | `1.0` | Multiplier on the Rhie-Chow coefficient `D_f = V/aP`. `1.0` is the natural coupled choice, since a coupled solve has no relaxation factor. Set it to a segregated reference run's momentum relaxation factor **only** when reproducing that reference exactly for verification - see section 8.3. |
@@ -749,7 +749,7 @@ COUPLED defaults chosen for this case (512000 cells): linearSolver PETSc; pseudo
 
 | Entry | Chosen when absent |
 | --- | --- |
-| `linearSolver` | `PETSc` if the binary has PETSc and the run is parallel or the mesh has more than 20,000 cells; else `SparseLU` |
+| `linearSolver` | `PETSc` if the binary has PETSc, except `SparseLU` for a serial run on a mesh of at most 1,000 cells in 2D or 500 in 3D, where the direct solve is as fast and exact. 3D meshes get the lower limit because the direct factorisation fills in so fast: `SparseLU` took 232 s on the 12,048-cell `finnedDuct` that PETSc runs in 2.0 s, and lost on every tutorial above these sizes |
 | `pseudoTransient` | `yes` for a steady run on PETSc or AmgX, at `pseudoCo 10` |
 | `adaptiveTolerance` | `yes` on PETSc or AmgX (`relTolMax 1e-1`, `relTolMin 1e-8`) |
 | `pcReuseInterval` | `8` on PETSc |
@@ -795,8 +795,8 @@ measured was best for both: a step that grows as the residual falls took the
 
 Requesting an Eigen backend in a parallel run is a fatal error, as is
 requesting `PETSc` from a binary built without it. The default already does the
-right thing: `PETSc` in parallel or above 20,000 cells, `SparseLU` otherwise
-(section 2.7).
+right thing: `SparseLU` for a serial run on a mesh of at most 1,000 cells in 2D or 500 in 3D,
+`PETSc` otherwise (section 2.7).
 
 ### 3.2 Serial or MPI
 
@@ -996,8 +996,8 @@ The tuned configuration also runs pseudo-transient continuation at `pseudoCo
 preconditioner ones, and neither is where the speed comes from.
 
 **On a small or two-dimensional case** the preconditioner is still the faster
-one (stripChannel 1.2 s against 12.8 s, section 2.4), but a small serial case
-is better off on `SparseLU`, which the defaults choose below 20,000 cells
+one (stripChannel 1.2 s against 12.8 s, section 2.4). Only a very small serial
+case is better off on `SparseLU`, which the defaults choose at up to 1,000 cells in 2D or 500 in 3D
 (section 2.7). `relTolMax 3e-2` is too loose for a case whose answer is judged
 on its sixth significant figure (section 4.7).
 
@@ -1409,8 +1409,8 @@ relative tolerance to set, and the Eigen `BiCGSTAB` path takes its tolerance
 from `tolerance` rather than `relTol`. Setting `adaptiveTolerance yes` on a
 serial run that has not asked for `linearSolver PETSc` is therefore harmless
 but does nothing - the schedule is computed and printed, and the backend
-discards it. **To exercise the feature in serial, name `linearSolver PETSc`
-explicitly**, since the serial default is `SparseLU`.
+discards it. **To exercise the feature on a very small serial case, name
+`linearSolver PETSc` explicitly**, since the default there is `SparseLU`.
 
 **Interaction with `relTol`, and what the two tolerances are measured
 against.** With the switch on, the dictionary `relTol` is no longer read by

@@ -205,7 +205,13 @@ void solveRegion
     // Entries the case leaves out are chosen from the case, so a COUPLED
     // dictionary with only nOuterIterations runs the fast recipe:
     //   linearSolver       PETSc when built in and the run is parallel or the
-    //                      mesh has more than 20000 cells, else SparseLU
+    //                      mesh is larger than the direct solver's limit,
+    //                      else SparseLU.  The limit is 1000 cells on 2D
+    //                      meshes and 500 on 3D ones, where the two cross
+    //                      (2D cavity: 0.37 s against 0.33 s at 1024 cells).
+    //                      Above it the factorisation's fill-in loses fast,
+    //                      in 3D above all: SparseLU took 232 s on the
+    //                      12288-cell finnedDuct that PETSc runs in 2.0 s
     //   pseudoTransient    yes for steady runs on PETSc or AmgX
     //                      (pseudoCo default 10)
     //   adaptiveTolerance  yes on PETSc or AmgX
@@ -220,7 +226,8 @@ void solveRegion
         {
             word b("SparseLU");
             #ifdef HAVE_PETSC
-            if (Pstream::parRun() || nGlobal > 20000) { b = "PETSc"; }
+            const label directLimit = mesh.nSolutionD() == 3 ? 500 : 1000;
+            if (Pstream::parRun() || nGlobal > directLimit) { b = "PETSc"; }
             #endif
             coupledDict.add("linearSolver", b);
             chosen.append("linearSolver " + b);

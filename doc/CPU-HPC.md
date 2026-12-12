@@ -102,7 +102,7 @@ The research and the baseline reorder the steps in the roadmap. New order, with 
 | 4 | **4.3 CPU block AMG** (done, section 4) (port of gpuAMG, FP32 cycle inside FP64 Krylov) | 56-95% of every iteration is the p-U solve, and its scaling is the cap | p-U solve 2x faster than the fieldsplit recipe on 1 and 8 ranks |
 | 5 | **4.6 Multi-region** (done, section 4), reading `foamMultiRun`'s layout | Builds on 4.5; monolithic is the consensus beyond two regions | a 3-region public case runs unchanged from `foamMultiRun`'s files |
 | 6 | **4.2 Assembly**, MPI + OpenMP (done, section 4; the 3% target not met) | Only 5-8% today; worth it once the solves shrink | assembly under 3% of an iteration |
-| 7 | **4.7 Small cases**, **4.8 cluster recipes** and a multi-node scaling run | Needs a cluster; the single-node baseline above is the reference | 1-4 node table in this file |
+| 7 | **4.7 Small cases** (done, section 4), **4.8 cluster recipes** and a multi-node scaling run | Needs a cluster; the single-node baseline above is the reference | 1-4 node table in this file |
 
 Every step re-runs `bench_cpu.sh` and adds its rows here, so each claim stays measured.
 
@@ -167,7 +167,7 @@ about 64 ranks until step 4.8 replaces it with a distributed coarse solve.
 ### 4.4 Case-aware defaults
 
 `COUPLED` entries a case leaves out are now chosen from the case (USAGE 2.7): PETSc above 20,000
-cells or in parallel, and on an iterative backend pseudo-time damping at `pseudoCo 10`, the
+cells or in parallel (lowered in 4.7 to 1,000 cells in 2D and 500 in 3D), and on an iterative backend pseudo-time damping at `pseudoCo 10`, the
 adaptive inner tolerance and preconditioner reuse every 8 outer iterations. The default
 `petscOptions` became the tuned large-case string (USAGE 2.4). Measured on an idle i9-13900 with
 a `COUPLED` dictionary holding only `nOuterIterations`, the pressure reference and
@@ -409,3 +409,58 @@ On the heated duct (512k cells, `solveEnergy yes`), 64% of each iteration is the
 solve. That is the benchmark case's own setting, `PBiCGStab` DILU to tolerance 1e-12 with
 `relTol 0` (84-143 iterations each time), which `foamRun` pays as well. A steady run needs only
 `relTol 0.01` to 0.1 there.
+
+### 4.7 Small cases
+
+The roadmap expected the crossover with SIMPLE near 300k cells and aimed for 100k. Measuring it
+first found the main cause elsewhere: the case-aware defaults (4.4) chose the SparseLU direct
+solver for every serial run up to 20,000 cells, and in 3-D its fill-in grows so fast that this
+was the slowest choice by far above a few hundred cells. Lid-driven cavity, one core, to the same
+tolerances:
+
+| Cells | PETSc (defaults) | SparseLU |
+| ---: | ---: | ---: |
+| 216 (3-D) | 0.26 s | 0.37 s |
+| 1,000 (3-D) | 0.53 s | 6.7 s |
+| 4,096 (3-D) | 1.2 s | 535 s, not converged |
+| 13,824 (3-D) | 5.5 s | 254 s for 3 outer iterations |
+| 1,024 (2-D) | 0.33 s | 0.37 s |
+| 2,025 (2-D) | 0.23 s | 0.47 s |
+
+The direct solve now applies up to 1,000 cells in 2-D and 500 in 3-D, where it is still as fast
+and gives the exact-solve answer. The shipped tutorials were all above that and ran 3-100x faster:
+finnedDuct 232 s to 2.0 s, stripChannelRAS 46 s to 13 s, stripChannel 7.4 s to 1.9 s, heatedDuct
+2.5 s to 0.9 s, cavity 1.2 s to 0.4 s, porousBlockage 1.2 s to 0.4 s. Their serial reference
+values are now PETSc's; the iterative solve stops a few outer iterations from the direct one
+(stripChannel 36 against 25) at the same `residualControl`, and the results differ in the 5th to
+7th digit (the READMEs give both). The roadmap's other ideas (reusing the symbolic factorisation,
+which SparseLU already did, and skipping the Schur split) were not needed.
+
+The crossover, measured after the change: the lid-driven cavity (pressure pinned) and the kEpsilon
+duct of `tools/gpu-bench`, one core each, a bare `COUPLED` dictionary against `foamRun` with the
+case's SIMPLE settings, both run to the case's `residualControl`, on a machine shared with an
+unrelated 8-rank job. gpuSimpleFoam (RTX 4000 Ada) for comparison, in its coupled mode (the same
+`COUPLED` dictionary) and as SIMPLE (`COUPLED` removed). Wall time with start-up, outer
+iterations in brackets:
+
+| Case | Cells | coupledSimpleFoam | `foamRun` | gpuSimpleFoam coupled | gpuSimpleFoam SIMPLE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cavity | 1,728 | 1.1 s (35) | **0.5 s** (83) | 1.2 s (37) | 1.6 s (85) |
+| Cavity | 13,824 | 5.4 s (48) | 5.2 s (205) | 2.6 s (52) | **2.4 s** (210) |
+| Cavity | 32,768 | 13.2 s (53) | 21.2 s (304) | **2.0 s** (54) | 3.8 s (307) |
+| Cavity | 110,592 | 53.7 s (54) | 156.7 s (556) | **5.3 s** (58) | 8.2 s (557) |
+| Cavity | 262,144 | 117.3 s (61) | 670.6 s (870) | **11.3 s** (62) | 19.4 s (871) |
+| Duct, kEpsilon | 4,096 | 1.1 s (14) | **0.6 s** (55) | 1.0 s (13) | 1.4 s (52) |
+| Duct, kEpsilon | 13,824 | 1.8 s (14) | 2.1 s (66) | **1.2 s** (12) | 1.5 s (66) |
+| Duct, kEpsilon | 32,768 | 3.4 s (14) | 7.0 s (94) | **1.3 s** (12) | 2.2 s (94) |
+| Duct, kEpsilon | 110,592 | 16.3 s (19) | 51.5 s (169) | **2.8 s** (14) | 3.8 s (169) |
+
+- **The CPU crossover is now about 14k cells** on both cases, well below the 100k target: from
+  there coupledSimpleFoam is faster than `foamRun` on one core, 3x at 110k cells and 5.7x on the
+  262k cavity.
+- Below it, `foamRun`'s cheap iterations win: a few thousand cells converge in under a second
+  either way.
+- On the GPU the coupled mode is faster than SIMPLE from 32k cells and about 2x faster than
+  coupledSimpleFoam on one core even at 13,824 cells; below that, start-up (about 0.5 s) and each
+  solve's fixed cost dominate.
+

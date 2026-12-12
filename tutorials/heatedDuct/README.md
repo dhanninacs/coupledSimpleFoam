@@ -96,19 +96,23 @@ measures.
 
 ## Expected outcome
 
-Verified with OpenFOAM 14 (build `14-7b05503f98a8`), serial Eigen SparseLU
+Verified with OpenFOAM 14 (build `14-7b05503f98a8`), serial, default PETSc
 backend:
 
 | Quantity | Value | Tolerance |
 |---|---|---|
-| Coupled outer iterations | **11** | exact; a different count means the setup changed |
+| Coupled outer iterations | **16** | exact; a different count means the setup changed |
 | Coupled p-U system size | 32 000 unknowns | exact |
-| Inlet-to-outlet Δp | **13.0918221595** m²/s² | to the printed digits |
-| Net wall heat flux | **1.7944553015** K m³/s | to the printed digits |
-| Energy-balance imbalance | 2.4e-09 % | order of magnitude; it is a linear-solver tolerance, not a physical quantity |
+| Inlet-to-outlet Δp | **13.0918240044** m²/s² | to the printed digits |
+| Net wall heat flux | **1.79445532631** K m³/s | to the printed digits |
+| Energy-balance imbalance | 1.5e-10 % | order of magnitude; it is a linear-solver tolerance, not a physical quantity |
 | Nu at x = 8.975 m | **7.5416** | against the exact 7.5407, i.e. +0.012 % |
 | Final `sum\|div(phi)\|` | 4.9e-14 (normalised 4.8e-15) | order of magnitude |
 | Segregated SIMPLE reference | **177** iterations | exact for the shipped `residualControl` |
+
+With `linearSolver SparseLU;` the run is the exact direct solve: **11**
+iterations, Δp = **13.0918221595** m²/s², wall heat flux **1.7944553015** K m³/s,
+imbalance 2.4e-9 %, the same Nusselt number, in about 2.5 s instead of 0.9 s.
 
 The wall heat flux is **kinematic**, in K m³/s: it is
 `alphaEff·grad(T)` integrated over the wall patches, that is a heat flux

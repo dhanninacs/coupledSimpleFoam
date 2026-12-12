@@ -265,8 +265,8 @@ COUPLED
     nOuterIterations    100;      // outer (Picard) iteration cap
 
     // SparseLU | BiCGSTAB (Eigen, serial) | PETSc (MPI and serial).
-    // Omit the key and the solver picks PETSc under MPI or above 20,000
-    // cells, SparseLU otherwise (doc/USAGE.md 2.7).
+    // Omit the key and the solver picks PETSc, except SparseLU for a serial
+    // run on at most 1000 cells in 2D or 500 in 3D (doc/USAGE.md 2.7).
     linearSolver        SparseLU;
 
     pRefCell            0;        // GLOBAL cell index; used only when no

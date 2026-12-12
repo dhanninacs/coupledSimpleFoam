@@ -2,8 +2,8 @@
 
 The 3-D tutorial. It is deliberately small — twelve thousand cells — because
 its point is not size but topology: constraint patches, a half-obstacle cut by
-a symmetry plane, and the sharp cost difference between the serial direct
-backend and PETSc once the stencil becomes three-dimensional.
+a symmetry plane, and the sharp cost difference between a direct solve and
+PETSc once the stencil becomes three-dimensional.
 
 ## What it demonstrates
 
@@ -17,10 +17,10 @@ backend and PETSc once the stencil becomes three-dimensional.
   symmetry plane, so the meshed fin is a *half* fin and `sideWall_lo` loses the
   40 faces the fin covers: 984 faces against 1 024 on the opposite side.
 - **Why the linear-algebra backend matters.** Sparse-LU fill-in explodes on a
-  3-D stencil. The same case that the serial direct backend grinds through in
-  about a minute takes a few seconds on four MPI ranks with PETSc. This is the
-  clearest teaching point in the tutorial set, and the reason
-  `Allrun-parallel` is the recommended way to run this case.
+  3-D stencil. With `linearSolver SparseLU;` the serial direct solve grinds
+  through this case in minutes; the default, PETSc, takes about 2 s on one
+  core. This is the clearest teaching point in the tutorial set, and the
+  reason the default picks the direct solver only below 500 cells in 3D.
 
 ## Physics and boundary conditions
 
@@ -74,8 +74,8 @@ exposed faces.
 ## How to run it
 
 ```sh
-./Allrun-parallel    # recommended: decomposePar + MPI + reconstructPar, PETSc
-./Allrun             # serial, Eigen SparseLU - correct, but about a minute
+./Allrun             # serial, PETSc, about 2 s
+./Allrun-parallel    # decomposePar + MPI + reconstructPar, PETSc
 ./Allclean
 ```
 
@@ -114,38 +114,40 @@ ranks:
 
 | Quantity | Serial | 4 ranks | Tolerance |
 |---|---|---|---|
-| Backend reported | `EigenSparseLU` | `PETSc` | — |
-| Coupled outer iterations | **16** | **22** | serial exact |
-| Inlet-to-outlet Δp | **0.5413873** | **0.54138671** | 6 digits between serial and parallel |
+| Backend reported | `PETSc` | `PETSc` | — |
+| Coupled outer iterations | **22** | **22** | serial exact |
+| Inlet-to-outlet Δp | **0.54138687** | **0.54138671** | 6 digits between serial and parallel |
 | Coupled system size | 48 192 unknowns | 48 192 unknowns | exact |
 
 Segregated reference on the identical mesh and schemes: **72 iterations**,
 Δp = **0.54431523** m²/s². The two solvers agree on the pressure drop to
-**0.54 %**, with **4.5× fewer outer iterations** for the coupled solve. The 4-rank run uses the PETSc defaults chosen for an iterative
-backend (pseudo-time damping, adaptive inner tolerance), so it takes more
-outer iterations than the exact serial solve and agrees with it to 6 digits.
+**0.54 %**, with **4.5× fewer outer iterations** for the coupled solve. Both runs use the PETSc defaults chosen for an iterative
+backend (pseudo-time damping, adaptive inner tolerance), so they take more
+outer iterations than the exact direct solve (`linearSolver SparseLU;`: **16**
+iterations, Δp = **0.5413873**) and agree with it to 6 digits.
 
 `Allrun` and `Allrun-parallel` print these values and warn if the iteration
-count differs from 16.
+count differs from 22.
 
 ## Runtime
 
-**This is the case where the backend choice is visible in wall clock.** On an
-idle machine the serial Eigen SparseLU solve takes about 70 s; the same case on
-four MPI ranks with PETSc takes a few seconds. Meshing is around 3 s either
+**This is the case where the backend choice is visible in wall clock.** With
+`linearSolver SparseLU;` the serial solve takes minutes (232 s measured, on a
+machine shared with another job); the default PETSc takes about 2 s on one
+core and a few seconds on four ranks. Meshing is around 3 s either
 way. Expect several-fold inflation on a loaded machine, and treat both figures
 as an order of magnitude rather than a benchmark — `doc/BENCHMARKS.md` is where
 measured timings belong.
 
 The ratio is the durable part of that statement. Run back to back on the same
-machine under the same load, the serial solve took 271 s and the 4-rank solve
-19.5 s: **an order of magnitude, from four ranks.** That is not parallel
-efficiency, it is the direct-versus-iterative difference showing up.
+machine under the same load, the serial direct solve took 232 s and the serial
+PETSc solve 2.0 s: **two orders of magnitude on one core.** That is the
+direct-versus-iterative difference, not parallel efficiency.
 
 The cause is structural, not a tuning problem: a sparse direct factorisation
 suffers fill-in that grows far faster on a 3-D stencil than on a 2-D one. The
-serial direct backend stays the right default for small 2-D work because it is
-exact and needs no tuning; for 3-D, use PETSc.
+direct solve stays the default only below 1000 cells in 2-D and 500 in 3-D,
+where it is exact, needs no tuning and is still as fast.
 
 ## Files worth reading
 

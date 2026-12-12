@@ -46,17 +46,19 @@ relaxationFactors
 COUPLED
 {
     // Cap on the coupled outer (Picard) iterations.  This case converges in
-    // 16; the cap only stops a runaway if the setup is perturbed.
+    // 22 (16 with the direct solve); the cap only stops a runaway if the setup is perturbed.
     nOuterIterations 60;
 
     // No `linearSolver` key on purpose.  With the key absent the solver picks
-    // the Eigen SparseLU direct backend in serial and PETSc under MPI, so this
-    // one case directory runs both ways unchanged.  Naming a serial Eigen
+    // PETSc (this mesh is above the direct solver's limit of 1000 cells in
+    // 2D, 500 in 3D), so this one case directory runs serial and under MPI
+    // unchanged.  `linearSolver SparseLU;` gives the exact direct solve the
+    // README quotes as the reference, serial only: naming a serial Eigen
     // backend (SparseLU, BiCGSTAB) in a parallel run is a fatal error.
     //
     // This case is the clearest demonstration of why the backend matters:
     // sparse-LU fill-in explodes on a 3-D stencil, so the serial direct solve
-    // takes about a minute where four MPI ranks on PETSc take a few seconds.
+    // takes minutes where PETSc takes about 2 s on one core.
 
     // Unused here: `outlet` is a fixedValue pressure patch, so it sets the
     // level and the solver prints
