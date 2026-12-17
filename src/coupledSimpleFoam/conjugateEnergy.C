@@ -890,11 +890,19 @@ void Foam::conjugateEnergy::solidMatrix
 
     diag = solidDiag_[s];
 
-    // Non-orthogonal correction (correctedSnGrad: always on); with
-    // fluxRequired or not the source is the same
-    source =
-        mesh.V()
-       *fvc::div(gammaMagSf*solidSnGrad_[s]().correction(T))().primitiveField();
+    // Non-orthogonal correction, as gaussLaplacianScheme adds it: only for
+    // schemes that have one (uncorrected and orthogonal abort when asked).
+    // With fluxRequired or not the source is the same
+    if (solidSnGrad_[s]().corrected())
+    {
+        source =
+            mesh.V()
+           *fvc::div(gammaMagSf*solidSnGrad_[s]().correction(T))().primitiveField();
+    }
+    else
+    {
+        source = scalarField(mesh.nCells(), scalar(0));
+    }
 
     const tmp<surfaceScalarField> tdeltaCoeffs(solidSnGrad_[s]().deltaCoeffs(T));
     const surfaceScalarField& deltaCoeffs = tdeltaCoeffs();

@@ -1,6 +1,6 @@
 # Build coupledSimpleFoam against the Foundation's OpenFOAM 14 package with PETSc (Ubuntu's
-# petsc-dev, hypre included) and run two tutorials as regression tests: cavity in serial and
-# stripChannel under `mpirun -parallel` on 4 ranks, each checked against its reference values.
+# petsc-dev, hypre included) and run three tutorials as regression tests: cavity and
+# cyclicConjugate in serial and stripChannel under `mpirun -parallel` on 4 ranks, each with its own check.
 # OMP_NUM_THREADS is left unset, so the parallel run also checks the per-rank thread default.
 name: Linux build and tests
 
@@ -61,6 +61,17 @@ jobs:
           dp=$(sed -n 's/.*pressure drop *: *\([0-9.eE+-]*\).*/\1/p' strip.log)
           awk -v d="$dp" 'BEGIN { r = 0.79284829; e = (d - r)/r; if (e < 0) e = -e;
                                   print "pressure drop", d, "relative error", e; exit !(e < 1e-5) }'
+
+      - name: cyclicConjugate, then with an uncorrected solid laplacian
+        shell: bash
+        run: |
+          set +u; . /opt/openfoam14/etc/bashrc; set -u
+          sh tutorials/cyclicConjugate/Allrun
+          # a scheme without a non-orthogonal correction used to abort the conjugate solve
+          sed -i 's/Gauss linear corrected/Gauss linear uncorrected/; s/default corrected/default uncorrected/' \
+              tutorials/cyclicConjugate/system/solid/fvSchemes
+          grep -q "Gauss linear uncorrected" tutorials/cyclicConjugate/system/solid/fvSchemes
+          sh tutorials/cyclicConjugate/Allrun
 
       - name: Logs
         if: failure()
