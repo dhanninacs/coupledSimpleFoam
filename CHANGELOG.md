@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Transient runs executed every `controlDict` function object twice per time step, so each
+  sample was written twice.
 - Conjugate runs stopped with "Not implemented" when a solid region's `laplacianSchemes` used
   `uncorrected` or `orthogonal`: the solid matrix asked the scheme for a non-orthogonal
   correction it does not have. It is now added only for schemes that have one, as OpenFOAM does.
@@ -19,12 +21,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Transient runs with several fluid regions (`foamMultiRun` cases): each time step solves every
+  fluid's flow, then the temperature of every region as one system, in serial and under
+  `-parallel`. Tutorial `transientTwoFluids`.
+- A transient run warns when `relaxationFactors` relax a turbulence field or T below 1: each is
+  solved once per time step, so relaxing it makes the result depend on the step.
 - Transient mode (`COUPLED { transient yes; }`) now takes the `backward` scheme as well as
   Euler, several outer correctors per step (`nOuterCorrectors`), RAS turbulence and the energy
   equation, and OpenFOAM's transient flux correction (`ddtCorr`, `ddtPhiCoeff`), so the answer
   no longer depends on the step size. Solid regions get `rho*Cv*ddt(T)`: on OpenFOAM's 3-region
-  CHT heatedDuct the temperatures agree with `foamMultiRun` to 0.017 K at Δt 0.05 s. Several
-  fluid regions still stop the run at start-up.
+  CHT heatedDuct the temperatures agree with `foamMultiRun` to 0.017 K at Δt 0.05 s.
 - `fallbackPreconditioner blockAMG` (PETSc): a failed `fieldsplit` solve hands the rest of the
   run to the block AMG. It is the default for transient runs.
 - Tutorial `cylinderTurek`: the Schäfer–Turek 2D-2 cylinder at Re = 100. At Δt = 0.005 s it gives

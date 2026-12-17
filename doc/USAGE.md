@@ -1652,7 +1652,16 @@ COUPLED
   from the solid's `physicalProperties`: top-level entries, or OpenFOAM's
   `mixture/equationOfState/rho` and `mixture/thermodynamics/Cv`. The fluids
   get `rhoCp*ddt(T)`. All regions use the fluid's `ddt` scheme.
-- **Not yet:** several fluid regions stop the run at start-up.
+- **Several fluid regions** (a `foamMultiRun` case): each time step solves the
+  flow of every fluid, then the temperature of every region as one system.
+  Every fluid's `COUPLED` needs `transient yes` and the same `ddt` scheme; each
+  may have its own `nOuterCorrectors`. Tutorial:
+  [`transientTwoFluids`](../tutorials/transientTwoFluids/).
+- **Relaxation factors:** turbulence (and a segregated T) is solved once per time
+  step with the case's `relaxationFactors`, so a factor below 1 slows its
+  evolution in time. The run warns about it; use 1, or leave the entry out.
+  OpenFOAM reads `kFinal` and the like on its last corrector; this solver does not
+  read the `Final` entries.
 
 **Transient conjugate heat transfer, OpenFOAM's `multiRegion/CHT/heatedDuct`**
 (3 regions, 40,560 cells after `splitMeshRegions`, a 525 W heater, from 300 K;
@@ -1670,6 +1679,21 @@ difference from the reference in any cell over t = 1–5 s:
 `foamMultiRun` treats the water as compressible (`rhoThermo`), and
 coupledSimpleFoam as incompressible with constant properties, so a few
 hundredths of a kelvin is the agreement to expect.
+
+**Two fluid regions, OpenFOAM's `multiRegion/CHT/shellAndTubeHeatExchanger`**
+on a coarsened mesh (123,838 cells, kEpsilon, from a uniform start, no
+relaxation factors in either solver). Mean temperatures at t = 2 s:
+
+| Run | Wall time | Solid | Shell | Tube |
+|---|---:|---:|---:|---:|
+| `foamMultiRun`, Δt 1e-3 s | 169 s (4 ranks) | 359.247 K | 584.318 K | 302.295 K |
+| `foamMultiRun`, Δt 2e-3 s | 73 s (4 ranks) | 359.170 K | 584.340 K | 302.293 K |
+| coupledSimpleFoam, Δt 2e-3 s | 492 s (1 rank, 6 threads) | 358.963 K | 584.393 K | 302.278 K |
+| coupledSimpleFoam, Δt 1e-2 s | 164 s (1 rank, 4 threads) | 357.733 K | 584.694 K | 302.196 K |
+
+The solid starts at 300 K, so at Δt 2e-3 s its rise is within 0.5% of the
+reference, and the difference falls with the step. At small steps the
+segregated solver is the faster one here.
 
 **Vortex shedding, Schäfer–Turek 2D-2** (`tutorials/cylinderTurek`, 24,520
 cells, Re 100, serial; window t >= 5 s):

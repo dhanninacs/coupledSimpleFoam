@@ -1,6 +1,6 @@
 # Build coupledSimpleFoam against the Foundation's OpenFOAM 14 package with PETSc (Ubuntu's
-# petsc-dev, hypre included) and run three tutorials as regression tests: cavity and
-# cyclicConjugate in serial and stripChannel under `mpirun -parallel` on 4 ranks, each with its own check.
+# petsc-dev, hypre included) and run four tutorials as regression tests: cavity and
+# cyclicConjugate in serial, stripChannel on 4 MPI ranks, and transientTwoFluids both ways.
 # OMP_NUM_THREADS is left unset, so the parallel run also checks the per-rank thread default.
 name: Linux build and tests
 
@@ -72,6 +72,13 @@ jobs:
               tutorials/cyclicConjugate/system/solid/fvSchemes
           grep -q "Gauss linear uncorrected" tutorials/cyclicConjugate/system/solid/fvSchemes
           sh tutorials/cyclicConjugate/Allrun
+
+      - name: transientTwoFluids (serial, then 3 MPI ranks)
+        shell: bash
+        run: |
+          set +u; . /opt/openfoam14/etc/bashrc; set -u
+          sh tutorials/transientTwoFluids/Allrun
+          sh tutorials/transientTwoFluids/Allrun -parallel
 
       - name: Logs
         if: failure()

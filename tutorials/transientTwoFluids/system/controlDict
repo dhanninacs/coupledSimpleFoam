@@ -1,0 +1,6 @@
+FoamFile { version 2.0; format ascii; class dictionary; object controlDict; }
+regionSolvers { hot fluid; cold fluid; wall solid; }
+startFrom startTime; startTime 0; stopAt endTime; endTime 0.5; deltaT 0.005;
+writeControl runTime; writeInterval 0.5; purgeWrite 0;
+writeFormat ascii; writePrecision 10; timeFormat general; timePrecision 6;
+runTimeModifiable no;

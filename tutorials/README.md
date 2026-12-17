@@ -20,6 +20,7 @@ installed, and nothing else. Each carries its own `Allrun`, `Allclean` and
 | [`functionObjects`](functionObjects/) | 480 | 2-D RANS channel | runtime `controlDict` function objects, the coupled `U`/`p` residual store, `writeControl writeTime` on the final step | a few seconds |
 | [`cyclicConjugate`](cyclicConjugate/) | 1 600 | periodic conjugate channel with a hot solid block | cyclic patches in the p-U system and in the combined fluid/solid temperature system; the `conjugate cyclic check` line | a few seconds |
 | [`foamMultiRunHeatedDuct`](foamMultiRunHeatedDuct/) | 124 800 | OpenFOAM's own 3-region `multiRegion/CHT/heatedDuct`: water, an aluminium wall, a 525 W heater | a `foamMultiRun` case run unchanged: `regionSolvers`, `p_rgh`, `coupledTemperature`, a solid-solid interface, a solid `heatSource`; the heat-balance gate | about 7 s |
+| [`transientTwoFluids`](transientTwoFluids/) | 1 000 | 2-D counter-flow exchanger: hot water, a steel wall, cold water, from a uniform start | `transient yes` with two fluid regions; each region's mean temperature gated against `foamMultiRun` | about 3 s |
 
 ## Running them
 

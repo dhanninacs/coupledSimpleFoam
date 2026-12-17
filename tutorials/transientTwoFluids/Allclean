@@ -1,0 +1,3 @@
+#!/bin/sh
+cd "${0%/*}" || exit 1
+rm -rf 0 constant/polyMesh constant/hot constant/cold constant/wall constant/cellToRegion [1-9]* 0.[0-9]* processor* postProcessing log.*
