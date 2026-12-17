@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Conjugate runs stopped with "Not implemented" when a solid region's `laplacianSchemes` used
+  `uncorrected` or `orthogonal`: the solid matrix asked the scheme for a non-orthogonal
+  correction it does not have. It is now added only for schemes that have one, as OpenFOAM does.
 - A `foamMultiRun` case with several fluid regions run on one rank with the
   PETSc build (FoamWin's `bin/msmpi`) stopped in the second fluid's solve at
   "Attempting to use an MPI routine after finalizing MPI": the first fluid's
