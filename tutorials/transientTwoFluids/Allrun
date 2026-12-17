@@ -1,0 +1,58 @@
+#!/bin/sh
+# transientTwoFluids - transient conjugate heat transfer with two fluid regions.
+#
+# A 2-D counter-flow exchanger in foamMultiRun's case layout: hot water, a
+# steel wall and cold water, from a uniform start to t = 0.5 s. Each time step
+# solves the flow of both fluids, then the temperature of the three regions as
+# one system. The check: the mean temperature of each region at t = 0.5 s
+# against foamMultiRun on the same mesh at a ten times smaller step.
+#
+#   ./Allrun              serial
+#   ./Allrun -parallel    3 ranks
+cd "${0%/*}" || exit 1
+
+if [ -z "$WM_PROJECT_DIR" ]; then
+    echo "$0: source the OpenFOAM etc/bashrc first." 1>&2
+    exit 1
+fi
+if ! command -v coupledSimpleFoam > /dev/null 2>&1; then
+    echo "$0: coupledSimpleFoam is not on PATH; run ./Allwmake first." 1>&2
+    exit 1
+fi
+
+./Allclean
+blockMesh > log.blockMesh 2>&1 || { echo "blockMesh failed"; tail -20 log.blockMesh; exit 1; }
+splitMeshRegions -cellZones all > log.splitMeshRegions 2>&1 \
+    || { echo "splitMeshRegions failed"; tail -20 log.splitMeshRegions; exit 1; }
+# splitMeshRegions wipes the region directories, so their files are kept in .orig
+for r in hot wall cold; do
+    cp constant/$r.orig/* constant/$r/ || exit 1
+done
+rm -rf 0 && cp -r 0.orig 0 || exit 1
+
+if [ "$1" = "-parallel" ]; then
+    decomposePar -allRegions > log.decomposePar 2>&1 || { echo "decomposePar failed"; exit 1; }
+    mpirun -np 3 coupledSimpleFoam -parallel > log.coupledSimpleFoam 2>&1 \
+        || { echo "solver failed"; tail -30 log.coupledSimpleFoam; exit 1; }
+    reconstructPar -allRegions -latestTime > log.reconstructPar 2>&1 || { echo "reconstructPar failed"; exit 1; }
+else
+    coupledSimpleFoam > log.coupledSimpleFoam 2>&1 \
+        || { echo "solver failed"; tail -30 log.coupledSimpleFoam; exit 1; }
+fi
+
+# region, foamMultiRun's mean T at deltaT 0.0005 s (every cell of a region has the same volume)
+status=0
+while read -r region ref; do
+    mean=$(awk '/^internalField/ { on = 1; next }  /^boundaryField/ { exit }
+                on && NF == 1 && $1 ~ /^[0-9.]+$/ { if (!n) { n = $1 } else { s += $1; c++ } }
+                END { if (c && c == n) printf "%.4f", s/c }' "0.5/$region/T")
+    echo "  mean T of $region: $mean K   (foamMultiRun: $ref K)"
+    awk -v m="$mean" -v r="$ref" 'BEGIN { d = m - r; if (d < 0) d = -d; exit !(m != "" && d < 0.02) }' \
+        || { echo "FAIL transientTwoFluids: $region is not within 0.02 K of foamMultiRun"; status=1; }
+done <<'EOF'
+hot 345.8455
+wall 311.5807
+cold 300.8804
+EOF
+[ $status -eq 0 ] && echo "PASS  transientTwoFluids"
+exit $status

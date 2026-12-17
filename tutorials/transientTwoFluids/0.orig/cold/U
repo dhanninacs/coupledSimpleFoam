@@ -1,0 +1,9 @@
+FoamFile { version 2.0; format ascii; class volVectorField; object U; }
+dimensions [0 1 -1 0 0 0 0]; internalField uniform (-0.05 0 0);
+boundaryField
+{
+    coldIn { type fixedValue; value uniform (-0.05 0 0); }
+    coldOut { type zeroGradient; }
+    "(top|bottom|cold_to_.*)" { type noSlip; }
+    frontAndBack { type empty; }
+}

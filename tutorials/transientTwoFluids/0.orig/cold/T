@@ -1,0 +1,9 @@
+FoamFile { version 2.0; format ascii; class volScalarField; object T; }
+dimensions [0 0 0 1 0 0 0]; internalField uniform 300;
+boundaryField
+{
+    coldIn { type fixedValue; value uniform 300; }
+    "(coldOut|top|bottom)" { type zeroGradient; }
+    "cold_to_.*" { type coupledTemperature; value uniform 300; }
+    frontAndBack { type empty; }
+}
