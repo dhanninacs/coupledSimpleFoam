@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `src/gpuChemistry`: chemistry on the GPU for OpenFOAM 14 `multicomponentFluid` (`type gpu;` in
+  `chemistryProperties`): OpenFOAM's Rodas34 per cell in CUDA (ode23s on request) with an analytic
+  Jacobian, the mechanism read from the chemistry model itself. FoamWin build; see
+  `doc/GPU-CHEMISTRY.md`. Experimental: from a cold start a counter-flow flame settles elsewhere than
+  with `seulex`, for a cause still open (`gpuCompare` compares the two models each step).
 - `fvModels` and `fvConstraints` (FoamWin issue #6). Momentum sources such as
   `porosityForce` and `semiImplicitSource` are assembled into the coupled
   momentum rows, matrix constraints are applied to the momentum matrix, and

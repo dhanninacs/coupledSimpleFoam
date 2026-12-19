@@ -1,0 +1,23 @@
+GPUCHEM_RPATH ?= -Wl,-rpath,$(GPUCHEM_DIR)/lib
+
+EXE_INC = \
+    -I$(GPUCHEM_DIR)/include \
+    -I$(LIB_SRC)/thermophysicalModels/chemistryModel/lnInclude \
+    -I$(LIB_SRC)/physicalProperties/lnInclude \
+    -I$(LIB_SRC)/thermophysicalModels/multicomponentThermo/lnInclude \
+    -I$(LIB_SRC)/thermophysicalModels/basic/lnInclude \
+    -I$(LIB_SRC)/thermophysicalModels/specie/lnInclude \
+    -I$(LIB_SRC)/thermophysicalModels/functions/Polynomial \
+    -I$(LIB_SRC)/ODE/lnInclude \
+    -I$(LIB_SRC)/finiteVolume/lnInclude \
+    -I$(LIB_SRC)/meshTools/lnInclude
+
+LIB_LIBS = \
+    -L$(GPUCHEM_DIR)/lib -lgpuchem $(GPUCHEM_RPATH) \
+    -lchemistryModel \
+    -lfluidThermophysicalModels \
+    -lmulticomponentThermophysicalModels \
+    -lspecie \
+    -lODE \
+    -lfiniteVolume \
+    -lmeshTools

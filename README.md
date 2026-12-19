@@ -83,6 +83,9 @@ Nu = 7.54.
   and `solver AmgX;` any scalar equation; 3-4x the PETSc backend on 10 CPU
   cores on the 2.1M-cell ducts measured. `amgxSmoother GS|DILU` picks the AMG smoother and
   `amgxConfig` takes a whole AmgX configuration. See [`doc/GPU-AMGX.md`](doc/GPU-AMGX.md).
+- **Chemistry on the GPU.** `src/gpuChemistry`: an OpenFOAM 14 chemistry model, `type gpu;`,
+  that integrates every cell's reactions at once on one NVIDIA GPU for `multicomponentFluid`
+  (experimental: a counter-flow flame does not yet settle where `seulex`'s does). See [`doc/GPU-CHEMISTRY.md`](doc/GPU-CHEMISTRY.md).
 - **Conjugate heat transfer.** `COUPLED/solidRegions` with `-region <fluid>`
   solves the temperature of the fluid and every solid region of a
   `splitMeshRegions` case as one system (cyclic patches included), on the GPU
@@ -299,6 +302,7 @@ selection procedure and the full limitation list are in
 | [`doc/INSTALL.md`](doc/INSTALL.md) | Prerequisites, build switches, and the optional PETSc build |
 | [`doc/USAGE.md`](doc/USAGE.md) | The `COUPLED` dictionary key by key, preconditioner and tolerance guidance, and the full list of limitations |
 | [`doc/GPU-AMGX.md`](doc/GPU-AMGX.md) | The AmgX GPU backend, the conjugate mode, the measurements on GPU and CPU, building on Linux and FoamWin, limits |
+| [`doc/GPU-CHEMISTRY.md`](doc/GPU-CHEMISTRY.md) | The GPU chemistry model for `multicomponentFluid`: the integrator, accuracy against Cantera and seulex, measurements, building for FoamWin, limits |
 | [`doc/BENCHMARKS.md`](doc/BENCHMARKS.md) | Iteration counts and wall-clock measurements against segregated SIMPLE, MPI scaling, the preconditioner study, the four-point size sweep and the tuned large-case configuration |
 | [`doc/VALIDATION.md`](doc/VALIDATION.md) | Verification evidence: discrete continuity, agreement with segregated references, parallel-vs-serial reproduction, regression gates |
 | [`doc/DEVELOPMENT.md`](doc/DEVELOPMENT.md) | Code layout, the OpenFOAM 14 API notes the implementation depends on, and how to add a backend |
@@ -329,6 +333,9 @@ coupledSimpleFoam/
 |   |-- eigenCoupledSolver.C/H   serial backend: SparseLU, BiCGSTAB
 |   |-- petscCoupledSolver.C/H   MPI backend: MATMPIAIJ + KSP
 |   `-- Make/{files,options}
+|-- src/gpuChemistry/
+|   |-- gpuchem/                 the CUDA integrator (C API), its build and Cantera check
+|   `-- chemistryModel/          the OpenFOAM chemistry model `type gpu;`
 |-- tutorials/
 |   |-- cavity/                  lid-driven cavity, laminar
 |   |-- stripChannel/            2-D interrupted-fin channel, laminar
